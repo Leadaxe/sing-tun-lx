@@ -467,6 +467,12 @@ func (s *System) processPacket(packet []byte) bool {
 }
 
 func (s *System) acceptLoop(listener net.Listener, tcpNat *TCPNat, isIPv6 bool) {
+	// lx/040: consecutive transient Accept failures on the current listener.
+	var transientFailures int
+	// lx/040: listeners recreated in a row without a single accepted
+	// connection — paces the recreation when an unclassified error keeps
+	// coming back on every new listener.
+	var barrenHeals int
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -474,20 +480,43 @@ func (s *System) acceptLoop(listener net.Listener, tcpNat *TCPNat, isIPv6 bool) 
 			// error, leaving the stack alive but every new TCP SYN NAT-rewritten
 			// onto a dead port (instant RST) until a VPN restart — the LxBox §047
 			// "browser dead, QUIC alive" failure. A deliberate System.Close is the
-			// only quiet exit; anything else means the listener died out from
-			// under us (e.g. a foreign close on a reused fd number from the
-			// Java side of the shared Android process) — log it (the errno names
-			// the killer) and recreate the listener.
+			// only quiet exit.
 			if s.closing.Load() {
 				return
 			}
-			newListener, healErr := s.healListener(listener, isIPv6, err)
-			if healErr != nil {
-				s.logger.Error("system stack: tcp", ipVersionSuffix(isIPv6), " accept loop died: ", err, "; relisten failed: ", healErr)
+			// Resource exhaustion (EMFILE and friends) leaves the listener
+			// intact: the pending connection stays in the kernel backlog and
+			// Accept fails again at once. Recreating the listener here would
+			// spin, drop the backlog and need a descriptor of its own, so wait
+			// with a growing pause and retry on the same listener.
+			if transientAcceptError(err) {
+				transientFailures++
+				if transientFailures == 1 {
+					s.logger.Warn("system stack: tcp", ipVersionSuffix(isIPv6), " accept failed: ", err, " — retrying on the same listener")
+				}
+				time.Sleep(acceptRetryDelay(transientFailures))
+				continue
+			}
+			// Anything else means the listener died out from under us (e.g. a
+			// foreign close on a reused fd number from the Java side of the
+			// shared Android process) — log it (the errno names the killer)
+			// and recreate the listener.
+			if barrenHeals > 0 {
+				time.Sleep(acceptRetryDelay(barrenHeals))
+			}
+			newListener := s.healListener(listener, isIPv6, err)
+			if newListener == nil {
 				return
 			}
 			listener = newListener
+			transientFailures = 0
+			barrenHeals++
 			continue
+		}
+		barrenHeals = 0
+		if transientFailures > 0 {
+			s.logger.Warn("system stack: tcp", ipVersionSuffix(isIPv6), " accept resumed after ", transientFailures, " failed attempts")
+			transientFailures = 0
 		}
 		connPort := M.SocksaddrFromNet(conn.RemoteAddr()).Port
 		session := tcpNat.LookupBack(connPort, 0)
@@ -502,11 +531,23 @@ func (s *System) acceptLoop(listener net.Listener, tcpNat *TCPNat, isIPv6 bool) 
 	}
 }
 
+// lx/040: pause before the next attempt after `failures` consecutive
+// failures: 5ms doubling up to one second, the net/http accept backoff.
+func acceptRetryDelay(failures int) time.Duration {
+	delay := 5 * time.Millisecond
+	for i := 1; i < failures && delay < time.Second; i++ {
+		delay *= 2
+	}
+	return min(delay, time.Second)
+}
+
 // lx/040: recreate a TCP forwarder listener that died out from under the
-// stack. Returns the replacement listener after publishing it (listener field
-// + atomic port) under listenAccess, or an error if the stack is closing or
-// the bind failed.
-func (s *System) healListener(dead net.Listener, isIPv6 bool, cause error) (net.Listener, error) {
+// stack. Publishes the replacement (listener field + atomic port) under
+// listenAccess and returns it. A failed bind is retried with a growing pause
+// for as long as the stack lives — giving up would leave TCP dead until a
+// restart, which is what this patch exists to prevent. Returns nil only when
+// the stack is closing.
+func (s *System) healListener(dead net.Listener, isIPv6 bool, cause error) net.Listener {
 	port := &s.tcpPort
 	if isIPv6 {
 		port = &s.tcpPort6
@@ -514,15 +555,33 @@ func (s *System) healListener(dead net.Listener, isIPv6 bool, cause error) (net.
 	oldPort := port.Load()
 	s.logger.Warn("system stack: tcp", ipVersionSuffix(isIPv6), " listener (port ", oldPort, ") accept failed: ", cause, " — recreating listener")
 	_ = dead.Close() // release netpoll state; harmless if already closed
-	newListener, err := s.listenTCP(isIPv6)
-	if err != nil {
-		return nil, err
+	var (
+		newListener net.Listener
+		failures    int
+	)
+	for {
+		var err error
+		newListener, err = s.listenTCP(isIPv6)
+		if err == nil {
+			break
+		}
+		if s.closing.Load() {
+			return nil
+		}
+		failures++
+		if failures == 1 {
+			s.logger.Error("system stack: tcp", ipVersionSuffix(isIPv6), " relisten failed: ", err, " — TCP is down, retrying")
+		}
+		time.Sleep(acceptRetryDelay(failures))
+		if s.closing.Load() {
+			return nil
+		}
 	}
 	s.listenAccess.Lock()
 	defer s.listenAccess.Unlock()
 	if s.closing.Load() {
 		_ = newListener.Close()
-		return nil, net.ErrClosed
+		return nil
 	}
 	if isIPv6 {
 		s.tcpListener6 = newListener
@@ -532,8 +591,8 @@ func (s *System) healListener(dead net.Listener, isIPv6 bool, cause error) (net.
 	newPort := uint32(M.SocksaddrFromNet(newListener.Addr()).Port)
 	port.Store(newPort)
 	recoveries := s.acceptRecoveries.Add(1)
-	s.logger.Warn("system stack: tcp", ipVersionSuffix(isIPv6), " listener recreated (port ", oldPort, " → ", newPort, ", recoveries: ", recoveries, ")")
-	return newListener, nil
+	s.logger.Warn("system stack: tcp", ipVersionSuffix(isIPv6), " listener recreated (port ", oldPort, " → ", newPort, ", recoveries: ", recoveries, ", failed binds: ", failures, ")")
+	return newListener
 }
 
 func ipVersionSuffix(isIPv6 bool) string {

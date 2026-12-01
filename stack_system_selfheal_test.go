@@ -20,6 +20,12 @@ import (
 	"github.com/sagernet/sing/common/logger"
 )
 
+var selfHealTestAddress = netip.MustParseAddr("127.0.0.1")
+
+func nopLogger() logger.Logger {
+	return logger.NOP()
+}
+
 func newSelfHealTestSystem(t *testing.T) *System {
 	t.Helper()
 	s := &System{
