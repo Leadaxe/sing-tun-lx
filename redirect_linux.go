@@ -539,6 +539,7 @@ func (r *autoRedirect) Close() error {
 	}
 	if r.useNFTables {
 		_ = runInNetworkNamespace(r.tunOptions.NetNs, func() error {
+			r.restoreRPFilter() // lx: put rp_filter back on close
 			r.cleanupNFTables()
 			r.cleanupRedirectRoutes()
 			return nil
@@ -549,6 +550,7 @@ func (r *autoRedirect) Close() error {
 		}
 	} else {
 		r.unregisterNetworkCallback()
+		r.restoreRPFilter() // lx: put rp_filter back on close
 		r.cleanupIPTables()
 		r.cleanupRedirectRoutes()
 		if r.androidVPNService {
@@ -746,6 +748,7 @@ func (r *autoRedirect) enableForwarding() {
 		}
 	}
 	if r.enableIPv4 {
+		r.saveRPFilter() // lx: put rp_filter back on close
 		write("/proc/sys/net/ipv4/ip_forward", "1", nil)
 		entries, err := os.ReadDir("/proc/sys/net/ipv4/conf")
 		if err != nil {
