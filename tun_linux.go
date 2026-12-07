@@ -74,13 +74,21 @@ func New(options Options) (Tun, error) {
 			return nativeTun, nil
 		})
 	}
+	vnetHdrEnabled, err := checkVNETHDREnabled(options.FileDescriptor)
+	if err != nil {
+		return nil, E.Cause(err, "check IFF_VNET_HDR enabled")
+	}
+	err = unix.SetNonblock(options.FileDescriptor, true)
+	if err != nil {
+		return nil, E.Cause(err, "set nonblock")
+	}
 	nativeTun := &NativeTun{
 		tunFd:   options.FileDescriptor,
 		tunFile: os.NewFile(uintptr(options.FileDescriptor), "tun"),
 		options: options,
 	}
-	if options.GSO {
-		err := nativeTun.enableGSO()
+	if vnetHdrEnabled {
+		err = nativeTun.enableGSO()
 		if err != nil {
 			if options.Logger != nil {
 				options.Logger.Warn(err)
@@ -159,10 +167,18 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
 	}
 
 	if t.options.GSO {
-		err = t.enableGSO()
-		if err != nil {
+		vnetHdrEnabled, vnetErr := checkVNETHDREnabled(t.tunFd)
+		if vnetErr != nil {
 			if t.options.Logger != nil {
-				t.options.Logger.Warn(err)
+				t.options.Logger.Warn(E.Cause(vnetErr, "enable offload: check IFF_VNET_HDR enabled"))
+			}
+		} else if !vnetHdrEnabled {
+			if t.options.Logger != nil {
+				t.options.Logger.Warn("enable offload: IFF_VNET_HDR not enabled")
+			}
+		} else if vnetErr = t.enableGSO(); vnetErr != nil {
+			if t.options.Logger != nil {
+				t.options.Logger.Warn(vnetErr)
 			}
 		}
 	}
@@ -192,13 +208,11 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
 }
 
 func (t *NativeTun) enableGSO() error {
-	vnetHdrEnabled, err := checkVNETHDREnabled(t.tunFd, t.options.Name)
+	readRawConn, err := t.tunFile.SyscallConn()
 	if err != nil {
-		return E.Cause(err, "enable offload: check IFF_VNET_HDR enabled")
+		return E.Cause(err, "enable offload: get raw conn")
 	}
-	if !vnetHdrEnabled {
-		return E.Cause(err, "enable offload: IFF_VNET_HDR not enabled")
-	}
+	t.readRawConn = readRawConn
 	t.vnetHdr = true
 	t.readBuffer = make([]byte, virtioNetHdrLen+gsoMaxSize)
 	t.tcpGROTable = newTCPGROTable()
@@ -214,10 +228,6 @@ func (t *NativeTun) enableGSO() error {
 		}
 	} else if setUDPOffload(t.tunFd) != nil {
 		t.gro.disableUDPGRO()
-	}
-	t.readRawConn, err = t.tunFile.SyscallConn()
-	if err != nil {
-		return E.Cause(err, "enable offload: get raw conn")
 	}
 	return nil
 }
@@ -371,7 +381,7 @@ func (t *NativeTun) Close() error {
 	if t.interfaceCallback != nil {
 		t.options.InterfaceMonitor.UnregisterCallback(t.interfaceCallback)
 	}
-	if t.options.EXP_ExternalConfiguration {
+	if t.options.FileDescriptor != 0 || t.options.EXP_ExternalConfiguration {
 		return common.Close(common.PtrOrNil(t.tunFile))
 	}
 	if t.options.DNSModeOrDefault() != DNSModeDisabled && t.options.NetNs == "" {
@@ -599,6 +609,29 @@ func (t *NativeTun) routes(tunLink netlink.Link) ([]netlink.Route, error) {
 	}
 	if !t.options.AutoRoute && len(t.options.Inet6Address) > 0 && len(t.options.Inet6RouteAddress) == 0 {
 		routeRanges = append(routeRanges, netip.PrefixFrom(netip.IPv6Unspecified(), 0))
+	}
+	if t.options.AutoRedirectMarkMode && t.options.DNSModeOrDefault() == DNSModeHijack {
+		for _, family := range []struct {
+			customized bool
+			dnsAddress func() ([]netip.Addr, error)
+		}{
+			{len(t.options.Inet4RouteAddress) > 0 || len(t.options.Inet4RouteExcludeAddress) > 0, t.options.Inet4DNSAddress},
+			{len(t.options.Inet6RouteAddress) > 0 || len(t.options.Inet6RouteExcludeAddress) > 0, t.options.Inet6DNSAddress},
+		} {
+			if !family.customized {
+				continue
+			}
+			dnsServers, err := family.dnsAddress()
+			if err != nil {
+				return nil, err
+			}
+			if len(dnsServers) == 0 || common.Any(routeRanges, func(it netip.Prefix) bool {
+				return it.Contains(dnsServers[0])
+			}) {
+				continue
+			}
+			routeRanges = append(routeRanges, netip.PrefixFrom(dnsServers[0], dnsServers[0].BitLen()))
+		}
 	}
 	// Do not create gateway on linux by default
 	gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()

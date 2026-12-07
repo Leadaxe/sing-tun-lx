@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -61,6 +62,7 @@ type System struct {
 	tcpNat6             *TCPNat
 	udpNat              *UDPNat
 	udpNATOptions       UDPNatOptions
+	udpDelivered        bool
 	dispatcher          *ForwardDispatcher
 	bindInterface       bool
 	interfaceFinder     control.InterfaceFinder
@@ -100,6 +102,8 @@ func NewSystem(options StackOptions) (Stack, error) {
 			MaxSize:          options.UDPNATMax,
 			InterfaceFinder:  options.InterfaceFinder,
 			ExcludeInterface: []string{options.TunOptions.Name},
+			Logger:           options.Logger,
+			MemoryPressure:   options.MemoryPressure,
 		},
 		bindInterface:       options.ForwarderBindInterface,
 		interfaceFinder:     options.InterfaceFinder,
@@ -282,6 +286,7 @@ func (s *System) tunLoop() {
 			}
 		}
 		s.dispatcher.Flush()
+		s.yieldUDPDelivery()
 	}
 }
 
@@ -302,6 +307,7 @@ func (s *System) wintunLoop(winTun WinTun) {
 			}
 		}
 		s.dispatcher.Flush()
+		s.yieldUDPDelivery()
 		release()
 	}
 }
@@ -350,6 +356,7 @@ func (s *System) batchLoopLinux(linuxTUN LinuxTUN, batchSize int) {
 			writeBuffers = writeBuffers[:0]
 		}
 		s.dispatcher.Flush()
+		s.yieldUDPDelivery()
 	}
 }
 
@@ -396,8 +403,17 @@ func (s *System) batchLoopDarwin(darwinTUN DarwinTUN) {
 			buf.ReleaseMulti(writeBuffers)
 		}
 		s.dispatcher.Flush()
+		s.yieldUDPDelivery()
 		buf.ReleaseMulti(releaseBuffers)
 	}
+}
+
+func (s *System) yieldUDPDelivery() {
+	if !s.udpDelivered {
+		return
+	}
+	s.udpDelivered = false
+	runtime.Gosched()
 }
 
 func (s *System) processPacket(packet []byte) bool {
@@ -831,6 +847,7 @@ func (s *System) processIPv4UDP(ipHdr header.IPv4, udpHdr header.UDP) error {
 		return nil
 	}
 	s.udpNat.NewPacket([][]byte{udpHdr.Payload()}, source, destination, nil)
+	s.udpDelivered = true
 	return nil
 }
 
@@ -844,6 +861,7 @@ func (s *System) processIPv6UDP(ipHdr header.IPv6, udpHdr header.UDP) error {
 		return nil
 	}
 	s.udpNat.NewPacket([][]byte{udpHdr.Payload()}, source, destination, nil)
+	s.udpDelivered = true
 	return nil
 }
 
