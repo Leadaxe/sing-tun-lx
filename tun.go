@@ -86,10 +86,8 @@ type Options struct {
 	IPRoute2AutoRedirectFallbackRuleIndex int
 	AutoRedirectMarkMode                  bool
 	AutoRedirectInputMark                 uint32
-	AutoRedirectInputMarkMask             uint32
 	AutoRedirectOutputMark                uint32
 	AutoRedirectResetMark                 uint32
-	AutoRedirectTProxyMark                uint32
 	AutoRedirectNFQueue                   uint16
 	ExcludeMPTCP                          bool
 	Inet4LoopbackAddress                  []netip.Addr
@@ -116,6 +114,8 @@ type Options struct {
 
 	// No work for TCP, do not use.
 	_TXChecksumOffload bool
+
+	autoRedirectIPTablesDNS bool
 
 	// For library usages.
 	EXP_DisableDNSHijack      bool
@@ -144,7 +144,7 @@ func (o *Options) DNSModeOrDefault() string {
 }
 
 func (o *Options) AutoRedirectOutputMarkOrDefault() uint32 {
-	return effectiveMark(o.AutoRedirectOutputMark, DefaultAutoRedirectOutputMark)
+	return effectiveMark(o.AutoRedirectOutputMark, DefaultAutoRedirectOutputMark, DefaultAutoRedirectOutputMarkAndroid)
 }
 
 func (o *Options) DNSServerAddress() ([]netip.Addr, error) {

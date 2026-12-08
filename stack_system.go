@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -61,6 +62,7 @@ type System struct {
 	tcpNat6             *TCPNat
 	udpNat              *UDPNat
 	udpNATOptions       UDPNatOptions
+	udpDelivered        atomic.Bool
 	dispatcher          *ForwardDispatcher
 	dispatchStage       *ForwardStage
 	processAccess       sync.Mutex
@@ -101,6 +103,8 @@ func NewSystem(options StackOptions) (Stack, error) {
 			Filtering:       options.UDPFiltering,
 			MaxSize:         options.UDPNATMax,
 			InterfaceFinder: options.InterfaceFinder,
+			Logger:          options.Logger,
+			MemoryPressure:  options.MemoryPressure,
 		},
 		bindInterface:       options.ForwarderBindInterface,
 		interfaceFinder:     options.InterfaceFinder,
@@ -308,6 +312,7 @@ func (s *System) tunLoop() {
 		}
 		s.dispatchStage.Flush()
 		s.processAccess.Unlock()
+		s.yieldUDPDelivery()
 	}
 }
 
@@ -330,6 +335,7 @@ func (s *System) wintunLoop(winTun WinTun) {
 		}
 		s.dispatchStage.Flush()
 		s.processAccess.Unlock()
+		s.yieldUDPDelivery()
 		release()
 	}
 }
@@ -380,6 +386,7 @@ func (s *System) batchLoopLinux(linuxTUN LinuxTUN, batchSize int) {
 		}
 		s.dispatchStage.Flush()
 		s.processAccess.Unlock()
+		s.yieldUDPDelivery()
 	}
 }
 
@@ -428,7 +435,14 @@ func (s *System) batchLoopDarwin(darwinTUN DarwinTUN) {
 		}
 		s.dispatchStage.Flush()
 		s.processAccess.Unlock()
+		s.yieldUDPDelivery()
 		buf.ReleaseMulti(releaseBuffers)
+	}
+}
+
+func (s *System) yieldUDPDelivery() {
+	if s.udpDelivered.Swap(false) {
+		runtime.Gosched()
 	}
 }
 
@@ -804,6 +818,7 @@ func (s *System) processIPv4UDP(ipHdr header.IPv4, udpHdr header.UDP) error {
 		return nil
 	}
 	s.udpNat.NewPacket([][]byte{udpHdr.Payload()}, source, destination, nil)
+	s.udpDelivered.Store(true)
 	return nil
 }
 
@@ -817,6 +832,7 @@ func (s *System) processIPv6UDP(ipHdr header.IPv6, udpHdr header.UDP) error {
 		return nil
 	}
 	s.udpNat.NewPacket([][]byte{udpHdr.Payload()}, source, destination, nil)
+	s.udpDelivered.Store(true)
 	return nil
 }
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math/rand"
 	"net"
+	"net/netip"
 	"slices"
 
 	"github.com/sagernet/netlink"
@@ -18,7 +19,7 @@ import (
 
 const redirectRouteRulePriority = 1
 
-func (r *autoRedirect) setupRedirectRoutes() error {
+func (r *autoRedirect) setupRedirectRoutes(addresses routeAddresses) error {
 	err := r.interfaceFinder.Update()
 	if err != nil {
 		return E.Cause(err, "update interfaces")
@@ -30,7 +31,7 @@ func (r *autoRedirect) setupRedirectRoutes() error {
 	r.cleanupRedirectRoutesLocked()
 	r.cleanupStaleRouteRules(redirectRouteRulePriority, 0)
 	if r.tproxyEnabled() {
-		r.cleanupStaleRouteRules(redirectRouteRulePriority, r.tunOptions.AutoRedirectTProxyMark)
+		r.cleanupStaleRouteRules(redirectRouteRulePriority, r.tproxyMark)
 	}
 	r.redirectRouteTableIndex = chooseRouteTableIndex(r.tunOptions.IPRoute2TableIndex, r.tproxyRouteTableIndex)
 	defer func() {
@@ -68,6 +69,10 @@ func (r *autoRedirect) setupRedirectRoutes() error {
 			return err
 		}
 	}
+	err = r.reconcileTunFallbackRoutesLocked(addresses)
+	if err != nil {
+		return err
+	}
 	r.redirectRoutesActive = true
 	return nil
 }
@@ -101,9 +106,9 @@ func (r *autoRedirect) tproxyRouteRule() *netlink.Rule {
 	rule := netlink.NewRule()
 	rule.Priority = redirectRouteRulePriority
 	rule.Family = unix.AF_INET6
-	rule.Mark = r.tunOptions.AutoRedirectTProxyMark
+	rule.Mark = r.tproxyMark
 	rule.MarkSet = true
-	rule.Mask = int(r.effectiveMarkMask())
+	rule.Mask = int(int32(r.packetMarkMask(r.tproxyMark)))
 	rule.Table = r.tproxyRouteTableIndex
 	return rule
 }
@@ -149,6 +154,7 @@ func (r *autoRedirect) cleanupRedirectRoutes() {
 }
 
 func (r *autoRedirect) cleanupRedirectRoutesLocked() {
+	r.cleanupTunFallbackRoutesLocked()
 	if r.redirectRouteTableIndex == 0 {
 		return
 	}
@@ -175,6 +181,123 @@ func (r *autoRedirect) cleanupRedirectRoutesLocked() {
 	if r.tproxyRouteTableIndex != 0 {
 		flushRouteTable(r.tproxyRouteTableIndex)
 		_ = netlink.RuleDel(r.tproxyRouteRule())
+	}
+}
+
+func (r *autoRedirect) reconcileTunFallbackRoutes(addresses routeAddresses) error {
+	r.redirectRouteAccess.Lock()
+	defer r.redirectRouteAccess.Unlock()
+	if !r.redirectRoutesActive {
+		return nil
+	}
+	return r.reconcileTunFallbackRoutesLocked(addresses)
+}
+
+func (r *autoRedirect) reconcileTunFallbackRoutesLocked(addresses routeAddresses) error {
+	if !r.tunOptions.AutoRedirectMarkMode ||
+		r.androidVPNService ||
+		!r.tunOptions.AutoRoute ||
+		r.tunOptions.EXP_ExternalConfiguration ||
+		r.tunOptions.FileDescriptor != 0 ||
+		r.tunOptions.IPRoute2TableIndex == 0 {
+		return nil
+	}
+	wantIPv4 := r.enableIPv4 && len(r.tunOptions.Inet4RouteAddress) > 0 && addresses.dynamicInclude4
+	wantIPv6 := r.enableIPv6 && len(r.tunOptions.Inet6RouteAddress) > 0 && addresses.dynamicInclude6
+	if r.enableIPv6 && !wantIPv6 && !r.useNFTables && r.tunOptions.DNSModeOrDefault() == DNSModeHijack &&
+		(len(r.tunOptions.Inet6RouteAddress) > 0 || len(r.tunOptions.Inet6RouteExcludeAddress) > 0) {
+		dnsServers, err := r.tunOptions.Inet6DNSAddress()
+		if err != nil {
+			return err
+		}
+		wantIPv6 = len(dnsServers) > 0
+	}
+	if wantIPv4 == r.tunFallbackIPv4Active && wantIPv6 == r.tunFallbackIPv6Active {
+		return nil
+	}
+	tunLink, err := netlink.LinkByName(r.tunOptions.Name)
+	if err != nil {
+		if !wantIPv4 && !wantIPv6 {
+			r.tunFallbackIPv4Active = false
+			r.tunFallbackIPv6Active = false
+			return nil
+		}
+		return E.Cause(err, "find tun interface")
+	}
+	updateFamily := func(family int, want bool, active *bool, gatewayAddr netip.Addr) error {
+		if want == *active {
+			return nil
+		}
+		var gateway net.IP
+		if !gatewayAddr.IsUnspecified() {
+			gateway = gatewayAddr.AsSlice()
+		}
+		route := netlink.Route{
+			Dst:       defaultDestination(family),
+			Gw:        gateway,
+			LinkIndex: tunLink.Attrs().Index,
+			Table:     r.tunOptions.IPRoute2TableIndex,
+			Priority:  1,
+		}
+		if want {
+			routeErr := netlink.RouteReplace(&route)
+			if routeErr != nil {
+				return E.Cause(routeErr, "replace tun fallback route")
+			}
+			*active = true
+		} else {
+			routeErr := netlink.RouteDel(&route)
+			if routeErr != nil && !errors.Is(routeErr, unix.ESRCH) && !errors.Is(routeErr, unix.ENOENT) {
+				return E.Cause(routeErr, "delete tun fallback route")
+			}
+			*active = false
+		}
+		return nil
+	}
+	err = updateFamily(unix.AF_INET, wantIPv4, &r.tunFallbackIPv4Active, r.tunOptions.Inet4GatewayAddr())
+	if err != nil {
+		return err
+	}
+	return updateFamily(unix.AF_INET6, wantIPv6, &r.tunFallbackIPv6Active, r.tunOptions.Inet6GatewayAddr())
+}
+
+func (r *autoRedirect) cleanupTunFallbackRoutesLocked() {
+	if !r.tunFallbackIPv4Active && !r.tunFallbackIPv6Active {
+		return
+	}
+	tunLink, err := netlink.LinkByName(r.tunOptions.Name)
+	if err != nil {
+		r.tunFallbackIPv4Active = false
+		r.tunFallbackIPv6Active = false
+		return
+	}
+	if r.tunFallbackIPv4Active {
+		var gateway net.IP
+		if gw := r.tunOptions.Inet4GatewayAddr(); !gw.IsUnspecified() {
+			gateway = gw.AsSlice()
+		}
+		_ = netlink.RouteDel(&netlink.Route{
+			Dst:       defaultDestination(unix.AF_INET),
+			Gw:        gateway,
+			LinkIndex: tunLink.Attrs().Index,
+			Table:     r.tunOptions.IPRoute2TableIndex,
+			Priority:  1,
+		})
+		r.tunFallbackIPv4Active = false
+	}
+	if r.tunFallbackIPv6Active {
+		var gateway net.IP
+		if gw := r.tunOptions.Inet6GatewayAddr(); !gw.IsUnspecified() {
+			gateway = gw.AsSlice()
+		}
+		_ = netlink.RouteDel(&netlink.Route{
+			Dst:       defaultDestination(unix.AF_INET6),
+			Gw:        gateway,
+			LinkIndex: tunLink.Attrs().Index,
+			Table:     r.tunOptions.IPRoute2TableIndex,
+			Priority:  1,
+		})
+		r.tunFallbackIPv6Active = false
 	}
 }
 

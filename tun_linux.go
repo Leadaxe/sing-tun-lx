@@ -77,13 +77,21 @@ func New(options Options) (Tun, error) {
 			return nativeTun, nil
 		})
 	}
+	vnetHdrEnabled, err := checkVNETHDREnabled(options.FileDescriptor)
+	if err != nil {
+		return nil, E.Cause(err, "check IFF_VNET_HDR enabled")
+	}
+	err = unix.SetNonblock(options.FileDescriptor, true)
+	if err != nil {
+		return nil, E.Cause(err, "set nonblock")
+	}
 	nativeTun := &NativeTun{
 		tunFd:   options.FileDescriptor,
 		tunFile: os.NewFile(uintptr(options.FileDescriptor), "tun"),
 		options: options,
 	}
-	if options.GSO {
-		err := nativeTun.enableGSO()
+	if vnetHdrEnabled {
+		err = nativeTun.enableGSO()
 		if err != nil {
 			if options.Logger != nil {
 				options.Logger.Warn(err)
@@ -201,10 +209,18 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
 	}
 
 	if t.options.GSO {
-		err = t.enableGSO()
-		if err != nil {
+		vnetHdrEnabled, vnetErr := checkVNETHDREnabled(t.tunFd)
+		if vnetErr != nil {
 			if t.options.Logger != nil {
-				t.options.Logger.Warn(err)
+				t.options.Logger.Warn(E.Cause(vnetErr, "enable offload: check IFF_VNET_HDR enabled"))
+			}
+		} else if !vnetHdrEnabled {
+			if t.options.Logger != nil {
+				t.options.Logger.Warn("enable offload: IFF_VNET_HDR not enabled")
+			}
+		} else if vnetErr = t.enableGSO(); vnetErr != nil {
+			if t.options.Logger != nil {
+				t.options.Logger.Warn(vnetErr)
 			}
 		}
 	}
@@ -234,13 +250,11 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
 }
 
 func (t *NativeTun) enableGSO() error {
-	vnetHdrEnabled, err := checkVNETHDREnabled(t.tunFd, t.options.Name)
+	readRawConn, err := t.tunFile.SyscallConn()
 	if err != nil {
-		return E.Cause(err, "enable offload: check IFF_VNET_HDR enabled")
+		return E.Cause(err, "enable offload: get raw conn")
 	}
-	if !vnetHdrEnabled {
-		return E.Cause(err, "enable offload: IFF_VNET_HDR not enabled")
-	}
+	t.readRawConn = readRawConn
 	t.vnetHdr = true
 	t.tcpGROTable = newTCPGROTable()
 	t.udpGROTable = newUDPGROTable()
@@ -255,10 +269,6 @@ func (t *NativeTun) enableGSO() error {
 		}
 	} else if setUDPOffload(t.tunFd) != nil {
 		t.gro.disableUDPGRO()
-	}
-	t.readRawConn, err = t.tunFile.SyscallConn()
-	if err != nil {
-		return E.Cause(err, "enable offload: get raw conn")
 	}
 	return nil
 }
@@ -424,7 +434,7 @@ func (t *NativeTun) Close() error {
 	if t.interfaceCallback != nil {
 		t.options.InterfaceMonitor.UnregisterCallback(t.interfaceCallback)
 	}
-	if t.options.EXP_ExternalConfiguration {
+	if t.options.FileDescriptor != 0 || t.options.EXP_ExternalConfiguration {
 		return common.Close(common.PtrOrNil(t.tunFile))
 	}
 	if t.options.DNSModeOrDefault() != DNSModeDisabled && t.options.NetNs == "" {
@@ -636,7 +646,7 @@ func (t *NativeTun) detachRuntimePoller() error {
 }
 
 func (t *NativeTun) vnetHeaderEnabled() (bool, error) {
-	return checkVNETHDREnabled(t.tunFd, t.options.Name)
+	return checkVNETHDREnabled(t.tunFd)
 }
 
 func prefixToIPNet(prefix netip.Prefix) *net.IPNet {
@@ -677,6 +687,29 @@ func (t *NativeTun) routes(tunLink netlink.Link) ([]netlink.Route, error) {
 	}
 	if !t.options.AutoRoute && len(t.options.Inet6Address) > 0 && len(t.options.Inet6RouteAddress) == 0 {
 		routeRanges = append(routeRanges, netip.PrefixFrom(netip.IPv6Unspecified(), 0))
+	}
+	if t.options.AutoRedirectMarkMode && t.options.DNSModeOrDefault() == DNSModeHijack {
+		for _, family := range []struct {
+			customized bool
+			dnsAddress func() ([]netip.Addr, error)
+		}{
+			{len(t.options.Inet4RouteAddress) > 0 || len(t.options.Inet4RouteExcludeAddress) > 0, t.options.Inet4DNSAddress},
+			{len(t.options.Inet6RouteAddress) > 0 || len(t.options.Inet6RouteExcludeAddress) > 0, t.options.Inet6DNSAddress},
+		} {
+			if !family.customized {
+				continue
+			}
+			dnsServers, err := family.dnsAddress()
+			if err != nil {
+				return nil, err
+			}
+			if len(dnsServers) == 0 || common.Any(routeRanges, func(it netip.Prefix) bool {
+				return it.Contains(dnsServers[0])
+			}) {
+				continue
+			}
+			routeRanges = append(routeRanges, netip.PrefixFrom(dnsServers[0], dnsServers[0].BitLen()))
+		}
 	}
 	// Do not create gateway on linux by default
 	gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()
@@ -747,21 +780,27 @@ func (t *NativeTun) rules() []*netlink.Rule {
 	priority6 := priority
 
 	if t.options.AutoRedirectMarkMode {
-		inputMark := effectiveMark(t.options.AutoRedirectInputMark, DefaultAutoRedirectInputMark)
-		outputMark := effectiveMark(t.options.AutoRedirectOutputMark, DefaultAutoRedirectOutputMark)
-		resetMark := effectiveMark(t.options.AutoRedirectResetMark, DefaultAutoRedirectResetMark)
-		tproxyMark := effectiveMark(t.options.AutoRedirectTProxyMark, DefaultAutoRedirectTProxyMark)
-		markMask := int(inputMark | outputMark | resetMark | tproxyMark)
-		inputMarkMask := markMask
-		if t.options.AutoRedirectInputMarkMask != 0 {
-			inputMarkMask = int(t.options.AutoRedirectInputMarkMask)
+		inputMark := effectiveMark(t.options.AutoRedirectInputMark, DefaultAutoRedirectInputMark, DefaultAutoRedirectInputMarkAndroid)
+		outputMark := effectiveMark(t.options.AutoRedirectOutputMark, DefaultAutoRedirectOutputMark, DefaultAutoRedirectOutputMarkAndroid)
+		resetMark := effectiveMark(t.options.AutoRedirectResetMark, DefaultAutoRedirectResetMark, DefaultAutoRedirectResetMarkAndroid)
+		var (
+			outputMarkMask int
+			inputMarkMask  int
+		)
+		if runtime.GOOS == "android" {
+			markMask := int(int32(inputMark | outputMark | resetMark))
+			outputMarkMask = markMask
+			inputMarkMask = markMask
+		} else {
+			outputMarkMask = int(int32(autoRedirectOutputMarkMask(inputMark, outputMark, resetMark)))
+			inputMarkMask = -1
 		}
 		if p4 {
 			it = netlink.NewRule()
 			it.Priority = priority
 			it.Mark = outputMark
 			it.MarkSet = true
-			it.Mask = markMask
+			it.Mask = outputMarkMask
 			it.Goto = priority + 2
 			it.Family = unix.AF_INET
 			rules = append(rules, it)
@@ -787,7 +826,7 @@ func (t *NativeTun) rules() []*netlink.Rule {
 			it.Priority = priority6
 			it.Mark = outputMark
 			it.MarkSet = true
-			it.Mask = markMask
+			it.Mask = outputMarkMask
 			it.Goto = priority6 + 2
 			it.Family = unix.AF_INET6
 			rules = append(rules, it)
@@ -813,7 +852,7 @@ func (t *NativeTun) rules() []*netlink.Rule {
 			it.Priority = t.options.IPRoute2AutoRedirectFallbackRuleIndex
 			it.Mark = outputMark
 			it.MarkSet = true
-			it.Mask = markMask
+			it.Mask = outputMarkMask
 			it.Invert = true
 			it.Table = t.options.IPRoute2TableIndex
 			it.Family = unix.AF_INET
@@ -824,7 +863,7 @@ func (t *NativeTun) rules() []*netlink.Rule {
 			it.Priority = t.options.IPRoute2AutoRedirectFallbackRuleIndex
 			it.Mark = outputMark
 			it.MarkSet = true
-			it.Mask = markMask
+			it.Mask = outputMarkMask
 			it.Invert = true
 			it.Table = t.options.IPRoute2TableIndex
 			it.Family = unix.AF_INET6
@@ -1285,6 +1324,7 @@ func (t *NativeTun) setSearchDomainForSystemdResolved() error {
 		return err
 	}
 	go func() {
+		_ = shell.Exec(ctlPath, "dnsovertls", t.options.Name, "no").Run()
 		_ = shell.Exec(ctlPath, "domain", t.options.Name, "~.").Run()
 		_ = shell.Exec(ctlPath, "default-route", t.options.Name, "true").Run()
 		_ = shell.Exec(ctlPath, append([]string{"dns", t.options.Name}, common.Map(dnsAddress, netip.Addr.String)...)...).Run()

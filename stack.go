@@ -46,6 +46,7 @@ type StackOptions struct {
 	Handler                Handler
 	Logger                 logger.Logger
 	ForwarderBindInterface bool
+	ForwardMulticast       bool
 	IncludeAllNetworks     bool
 	InterfaceFinder        control.InterfaceFinder
 	MemoryPressure         func() MemoryPressure
@@ -57,6 +58,11 @@ func NewStack(
 	stack string,
 	options StackOptions,
 ) (Stack, error) {
+	handler, err := wrapStackHandler(options)
+	if err != nil {
+		return nil, err
+	}
+	options.Handler = handler
 	switch stack {
 	case "", "go":
 		return NewGo(options)

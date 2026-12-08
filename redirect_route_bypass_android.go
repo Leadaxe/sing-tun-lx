@@ -12,18 +12,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func (r *autoRedirect) setupBypassRoute() {
-	if r.routeAddressSet == nil {
+func (r *autoRedirect) setupBypassRoute(addresses routeAddresses) {
+	if !r.hasAddressFilter() {
 		return
 	}
 	r.bypassRouteAccess.Lock()
 	defer r.bypassRouteAccess.Unlock()
 	r.cleanupStaleRouteRules(r.androidVPNServiceRulePriority(), 0)
+	r.cleanupStaleRouteRules(r.androidVPNServiceRulePriority()+1, 0)
 	r.bypassRouteTableIndex = chooseRouteTableIndex(r.tunOptions.IPRoute2TableIndex, r.redirectRouteTableIndex, r.tproxyRouteTableIndex)
-	err := r.refreshBypassAddressesLocked()
-	if err == nil {
-		err = r.rebuildBypassRouteLocked()
-	}
+	r.bypassAddresses = addresses
+	err := r.rebuildBypassRouteLocked()
 	if err != nil {
 		r.cleanupBypassRouteLocked()
 		r.logger.Warn("address set destinations keep their pre-match bypass: setup bypass route: ", err)
@@ -41,27 +40,14 @@ func (r *autoRedirect) updateBypassRoute() error {
 	return r.rebuildBypassRouteLocked()
 }
 
-func (r *autoRedirect) UpdateRouteAddressSet() error {
+func (r *autoRedirect) updateBypassRouteAddresses(addresses routeAddresses) error {
 	r.bypassRouteAccess.Lock()
 	defer r.bypassRouteAccess.Unlock()
 	if !r.bypassRouteActive {
 		return nil
 	}
-	err := r.refreshBypassAddressesLocked()
-	if err != nil {
-		return err
-	}
+	r.bypassAddresses = addresses
 	return r.rebuildBypassRouteLocked()
-}
-
-func (r *autoRedirect) refreshBypassAddressesLocked() error {
-	include, exclude, err := r.routeAddressSet()
-	if err != nil {
-		return E.Cause(err, "fetch route address set")
-	}
-	r.bypassIncludeAddresses = include
-	r.bypassExcludeAddresses = exclude
-	return nil
 }
 
 func (r *autoRedirect) cleanupBypassRoute() {
@@ -76,7 +62,13 @@ func (r *autoRedirect) cleanupBypassRouteLocked() {
 		return
 	}
 	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
-		_ = netlink.RuleDel(r.bypassRouteRule(family))
+		ruleList, err := netlink.RuleListFiltered(family, &netlink.Rule{Table: r.bypassRouteTableIndex}, netlink.RT_FILTER_TABLE)
+		if err != nil {
+			continue
+		}
+		for index := range ruleList {
+			_ = netlink.RuleDel(&ruleList[index])
+		}
 	}
 	flushRouteTable(r.bypassRouteTableIndex)
 }
@@ -96,22 +88,29 @@ func (r *autoRedirect) rebuildBypassRouteLocked() error {
 
 func (r *autoRedirect) rebuildBypassRouteFamilyLocked(family int) error {
 	tunPrefixes := r.tunOptions.Inet4Address
+	include := r.bypassAddresses.include4
+	exclude := r.bypassAddresses.exclude4
 	if family == unix.AF_INET6 {
 		tunPrefixes = r.tunOptions.Inet6Address
+		include = r.bypassAddresses.include6
+		exclude = r.bypassAddresses.exclude6
 	}
-	set, err := bypassAddressSet(family, r.bypassIncludeAddresses, r.bypassExcludeAddresses, tunPrefixes)
+	set, err := bypassAddressSet(family, include, exclude, tunPrefixes)
 	if err != nil {
 		return E.Cause(err, "build bypass address set")
-	}
-	rule := r.bypassRouteRule(family)
-	if len(set.Ranges()) == 0 {
-		_ = netlink.RuleDel(rule)
-		flushRouteTableFamily(r.bypassRouteTableIndex, family)
-		return nil
 	}
 	ruleList, err := netlink.RuleList(family)
 	if err != nil {
 		return E.Cause(err, "list rules")
+	}
+	if len(set.Ranges()) == 0 {
+		for index := range ruleList {
+			if ruleList[index].Table == r.bypassRouteTableIndex {
+				_ = netlink.RuleDel(&ruleList[index])
+			}
+		}
+		flushRouteTableFamily(r.bypassRouteTableIndex, family)
+		return nil
 	}
 	sources := r.bypassRouteSources(family, ruleList)
 	// netd rebuilds its rules and tables asynchronously after a network
@@ -136,15 +135,68 @@ func (r *autoRedirect) rebuildBypassRouteFamilyLocked(family int) error {
 	if changed > 0 {
 		r.logger.Debug("bypass route family ", family, ": ", changed, " of ", len(routes), " routes changed, from ", len(sources), " sources")
 	}
-	if !slices.ContainsFunc(ruleList, func(it netlink.Rule) bool {
-		return it.Table == r.bypassRouteTableIndex
-	}) {
-		err = netlink.RuleAdd(rule)
-		if err != nil {
-			return E.Cause(err, "add bypass rule")
+	return r.reconcileBypassRouteRuleLocked(family, ruleList)
+}
+
+func (r *autoRedirect) reconcileBypassRouteRuleLocked(family int, ruleList []netlink.Rule) error {
+	rule := r.bypassRouteRule(family)
+	var exists bool
+	for index := range ruleList {
+		currentRule := &ruleList[index]
+		if currentRule.Table != r.bypassRouteTableIndex {
+			continue
 		}
+		if !exists && bypassRouteRuleEquals(currentRule, rule) {
+			exists = true
+			continue
+		}
+		_ = netlink.RuleDel(currentRule)
+	}
+	if exists {
+		return nil
+	}
+	err := netlink.RuleAdd(rule)
+	if err != nil {
+		return E.Cause(err, "add bypass rule")
+	}
+	if rule.Dport == nil {
+		return nil
+	}
+	// Kernels before 4.17 skip the unknown FRA_DPORT_RANGE attribute but keep
+	// the invert flag, leaving a rule that never matches.
+	ruleList, err = netlink.RuleListFiltered(family, &netlink.Rule{Table: r.bypassRouteTableIndex}, netlink.RT_FILTER_TABLE)
+	if err != nil {
+		return E.Cause(err, "list bypass rules")
+	}
+	var dportDropped bool
+	for index := range ruleList {
+		currentRule := &ruleList[index]
+		if currentRule.Dport != nil {
+			continue
+		}
+		dportDropped = true
+		_ = netlink.RuleDel(currentRule)
+	}
+	if !dportDropped {
+		return nil
+	}
+	r.bypassRouteDportUnsupported = true
+	r.logger.Warn("bypass rule: destination port match unsupported by kernel, DNS queries to bypassed addresses skip hijack")
+	err = netlink.RuleAdd(r.bypassRouteRule(family))
+	if err != nil {
+		return E.Cause(err, "add bypass rule")
 	}
 	return nil
+}
+
+func bypassRouteRuleEquals(left *netlink.Rule, right *netlink.Rule) bool {
+	if left.Priority != right.Priority || left.Invert != right.Invert {
+		return false
+	}
+	if left.Dport == nil || right.Dport == nil {
+		return left.Dport == right.Dport
+	}
+	return *left.Dport == *right.Dport
 }
 
 func (r *autoRedirect) reconcileBypassRoutesLocked(family int, desired []netlink.Route) (int, error) {
@@ -207,12 +259,19 @@ func routeSourceEquals(left *net.IPNet, right *net.IPNet) bool {
 
 func (r *autoRedirect) bypassRouteRule(family int) *netlink.Rule {
 	rule := netlink.NewRule()
-	rule.Priority = r.androidVPNServiceRulePriority()
+	rule.Priority = r.androidVPNServiceRulePriority() + 1
 	rule.Family = family
 	rule.Table = r.bypassRouteTableIndex
-	if r.tunOptions.DNSModeOrDefault() == DNSModeHijack {
-		rule.Invert = true
-		rule.Dport = netlink.NewRulePortRange(53, 53)
+	if !r.bypassRouteDportUnsupported && r.tunOptions.DNSModeOrDefault() == DNSModeHijack {
+		dnsAddress := r.tunOptions.Inet4DNSAddress
+		if family == unix.AF_INET6 {
+			dnsAddress = r.tunOptions.Inet6DNSAddress
+		}
+		dnsServers, _ := dnsAddress()
+		if len(dnsServers) > 0 {
+			rule.Invert = true
+			rule.Dport = netlink.NewRulePortRange(53, 53)
+		}
 	}
 	return rule
 }
@@ -288,17 +347,17 @@ func buildBypassRoutes(family int, set *netipx.IPSet, sources []netlink.Route, t
 
 func bypassAddressSet(family int, include []netip.Prefix, exclude []netip.Prefix, tunPrefixes []netip.Prefix) (*netipx.IPSet, error) {
 	var builder netipx.IPSetBuilder
-	for _, prefix := range exclude {
-		if prefixMatchesFamily(family, prefix) {
-			builder.AddPrefix(prefix)
-		}
-	}
 	if len(include) > 0 {
 		builder.AddPrefix(unspecifiedPrefix(family))
 		for _, prefix := range include {
 			if prefixMatchesFamily(family, prefix) {
 				builder.RemovePrefix(prefix)
 			}
+		}
+	}
+	for _, prefix := range exclude {
+		if prefixMatchesFamily(family, prefix) {
+			builder.AddPrefix(prefix)
 		}
 	}
 	for _, prefix := range tunPrefixes {

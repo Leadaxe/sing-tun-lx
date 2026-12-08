@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"errors"
 	"net/netip"
 	"os"
 	"runtime"
@@ -27,8 +28,8 @@ type goLinuxDevice struct {
 	offloadProbePending atomic.Bool
 	transmitOffload     atomic.Bool
 	udpTransmitDisabled atomic.Bool
-	droppedEngineFrames goDropCounter
-	droppedDataFrames   goDropCounter
+	droppedEngineFrames dropCounter
+	droppedDataFrames   dropCounter
 	closing             atomic.Bool
 }
 
@@ -64,7 +65,11 @@ func newGoPlatformQueues(stack *Go) ([]goPlatformIO, error) {
 			offloadErr = setTCPOffload(nativeTun.rawFileDescriptor())
 		}
 		if offloadErr != nil {
-			stack.logger.Warn(E.Cause(offloadErr, "go: set TSO offload"))
+			if errors.Is(offloadErr, unix.EPERM) && nativeTun.options.FileDescriptor != 0 {
+				device.offloadProbePending.Store(true)
+			} else {
+				stack.logger.Warn(E.Cause(offloadErr, "go: set TSO offload"))
+			}
 		} else {
 			device.offloadProbePending.Store(true)
 		}
@@ -221,7 +226,7 @@ func (o *goLinuxIO) writeFrame(frame [][]byte, meta ForwardFrameMeta) error {
 				return os.ErrClosed
 			}
 		case unix.EAGAIN, unix.ENOBUFS, unix.ENOMEM:
-			o.device.droppedEngineFrames.record(o.device.stack.logger, "engine frames")
+			o.device.droppedEngineFrames.record(o.device.stack.logger, "go: ", "engine frames")
 			return errGoFrameDropped
 		default:
 			if errno == unix.EBADF && o.device.closing.Load() {
@@ -253,7 +258,7 @@ func (o *goLinuxIO) writeData(frame [][]byte, meta ForwardFrameMeta, owner *GoCo
 			// Before Linux 6.6, tun_alloc_skb places the whole frame in the skb head unless the
 			// virtio header carries a header length, so a large frame needs a high-order
 			// allocation, which fails with ENOBUFS under memory fragmentation.
-			o.device.droppedDataFrames.record(o.device.stack.logger, "data frames")
+			o.device.droppedDataFrames.record(o.device.stack.logger, "go: ", "data frames")
 			return errGoFrameDropped
 		case unix.EAGAIN:
 			// tun chardev writes complete into netif_rx, which drops on backlog overflow
@@ -262,7 +267,7 @@ func (o *goLinuxIO) writeData(frame [][]byte, meta ForwardFrameMeta, owner *GoCo
 				return os.ErrClosed
 			}
 			if waited >= goTransmitBackoffBudget {
-				o.device.droppedDataFrames.record(o.device.stack.logger, "data frames")
+				o.device.droppedDataFrames.record(o.device.stack.logger, "go: ", "data frames")
 				return errGoFrameDropped
 			}
 			time.Sleep(delay)
@@ -421,7 +426,7 @@ func (o *goLinuxIO) writePacketBatch(frames []goUDPFrame) error {
 			}
 		}
 		if errno == unix.EAGAIN || errno == unix.ENOBUFS || errno == unix.ENOMEM {
-			o.device.droppedEngineFrames.record(o.device.stack.logger, "UDP frames")
+			o.device.droppedEngineFrames.record(o.device.stack.logger, "go: ", "UDP frames")
 			writeError = E.Errors(writeError, errGoFrameDropped)
 		} else if errno != 0 {
 			writeError = E.Errors(writeError, E.Cause(errno, "go: write UDP batch"))

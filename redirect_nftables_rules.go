@@ -23,7 +23,42 @@ import (
 var allocSetID uint32
 
 func init() {
-	allocSetID = 6
+	allocSetID = 8
+}
+
+func (r *autoRedirect) nftablesCreateAddressSets(
+	nft *nftables.Conn, table *nftables.Table,
+	addresses routeAddresses, update bool,
+) error {
+	if r.hasRouteAddressConfig() {
+		if r.enableIPv4 {
+			_, err := nftablesCreateIPSet(nft, table, 1, "inet4_route_address_set", nftables.TableFamilyIPv4, nil, addresses.include4, true, update)
+			if err != nil {
+				return E.Cause(err, "create ipv4 route address set")
+			}
+		}
+		if r.enableIPv6 {
+			_, err := nftablesCreateIPSet(nft, table, 2, "inet6_route_address_set", nftables.TableFamilyIPv6, nil, addresses.include6, true, update)
+			if err != nil {
+				return E.Cause(err, "create ipv6 route address set")
+			}
+		}
+	}
+	if r.hasRouteExcludeAddressConfig() {
+		if r.enableIPv4 {
+			_, err := nftablesCreateIPSet(nft, table, 3, "inet4_route_exclude_address_set", nftables.TableFamilyIPv4, nil, addresses.exclude4, false, update)
+			if err != nil {
+				return E.Cause(err, "create ipv4 route exclude address set")
+			}
+		}
+		if r.enableIPv6 {
+			_, err := nftablesCreateIPSet(nft, table, 4, "inet6_route_exclude_address_set", nftables.TableFamilyIPv6, nil, addresses.exclude6, false, update)
+			if err != nil {
+				return E.Cause(err, "create ipv6 route exclude address set")
+			}
+		}
+	}
+	return nil
 }
 
 func (r *autoRedirect) nftablesCreateLocalAddressSets(
@@ -157,7 +192,7 @@ func (r *autoRedirect) nftablesCreateExcludeRules(nft *nftables.Conn, table *nft
 						&expr.Ct{Key: expr.CtKeyDIRECTION, Register: 1},
 						&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{1}},
 					},
-					r.nftablesMarkMatch(true, expr.CmpOpNeq, r.tunFlowMark()),
+					r.nftablesMarkMatch(true, expr.CmpOpNeq, r.tunFlowMark),
 					[]expr.Any{&expr.Counter{}, &expr.Verdict{Kind: expr.VerdictReturn}},
 				),
 			})
@@ -173,7 +208,7 @@ func (r *autoRedirect) nftablesCreateExcludeRules(nft *nftables.Conn, table *nft
 				&expr.Verdict{Kind: expr.VerdictReturn},
 			),
 		})
-		for _, mark := range []uint32{r.tunOptions.AutoRedirectInputMark, r.tunFlowMark()} {
+		for _, mark := range []uint32{r.tunOptions.AutoRedirectInputMark, r.tunFlowMark} {
 			nft.AddRule(&nftables.Rule{
 				Table: table,
 				Chain: chain,
@@ -582,38 +617,6 @@ func (r *autoRedirect) nftablesCreateExcludeRules(nft *nftables.Conn, table *nft
 		}
 	}
 
-	if len(r.tunOptions.Inet4RouteAddress) > 0 {
-		inet4RouteAddress, err := nftablesCreateIPSet(nft, table, 0, "", nftables.TableFamilyIPv4, nil, r.tunOptions.Inet4RouteAddress, false, false)
-		if err != nil {
-			return E.Cause(err, "create ipv4 route address set")
-		}
-		nftablesCreateExcludeDestinationIPSet(nft, table, chain, inet4RouteAddress.ID, inet4RouteAddress.Name, nftables.TableFamilyIPv4, true)
-	}
-
-	if len(r.tunOptions.Inet6RouteAddress) > 0 {
-		inet6RouteAddress, err := nftablesCreateIPSet(nft, table, 0, "", nftables.TableFamilyIPv6, nil, r.tunOptions.Inet6RouteAddress, false, false)
-		if err != nil {
-			return E.Cause(err, "create ipv6 route address set")
-		}
-		nftablesCreateExcludeDestinationIPSet(nft, table, chain, inet6RouteAddress.ID, inet6RouteAddress.Name, nftables.TableFamilyIPv6, true)
-	}
-
-	if len(r.tunOptions.Inet4RouteExcludeAddress) > 0 {
-		inet4RouteExcludeAddress, err := nftablesCreateIPSet(nft, table, 0, "", nftables.TableFamilyIPv4, nil, r.tunOptions.Inet4RouteExcludeAddress, false, false)
-		if err != nil {
-			return E.Cause(err, "create ipv4 route exclude address set")
-		}
-		nftablesCreateExcludeDestinationIPSet(nft, table, chain, inet4RouteExcludeAddress.ID, inet4RouteExcludeAddress.Name, nftables.TableFamilyIPv4, false)
-	}
-
-	if len(r.tunOptions.Inet6RouteExcludeAddress) > 0 {
-		inet6RouteExcludeAddress, err := nftablesCreateIPSet(nft, table, 0, "", nftables.TableFamilyIPv6, nil, r.tunOptions.Inet6RouteExcludeAddress, false, false)
-		if err != nil {
-			return E.Cause(err, "create ipv6 route exclude address set")
-		}
-		nftablesCreateExcludeDestinationIPSet(nft, table, chain, inet6RouteExcludeAddress.ID, inet6RouteExcludeAddress.Name, nftables.TableFamilyIPv6, false)
-	}
-
 	if r.tunOptions.DNSModeOrDefault() == DNSModeHijack &&
 		(chain.Hooknum == nftables.ChainHookPrerouting ||
 			(r.tunOptions.AutoRedirectMarkMode && chain.Hooknum == nftables.ChainHookOutput)) {
@@ -684,6 +687,24 @@ func (r *autoRedirect) nftablesCreateExcludeRules(nft *nftables.Conn, table *nft
 				&expr.Verdict{Kind: expr.VerdictReturn},
 			},
 		})
+	}
+
+	if r.hasRouteAddressConfig() {
+		if r.enableIPv4 {
+			nftablesCreateExcludeDestinationIPSet(nft, table, chain, 1, "inet4_route_address_set", nftables.TableFamilyIPv4, true)
+		}
+		if r.enableIPv6 {
+			nftablesCreateExcludeDestinationIPSet(nft, table, chain, 2, "inet6_route_address_set", nftables.TableFamilyIPv6, true)
+		}
+	}
+
+	if r.hasRouteExcludeAddressConfig() {
+		if r.enableIPv4 {
+			nftablesCreateExcludeDestinationIPSet(nft, table, chain, 3, "inet4_route_exclude_address_set", nftables.TableFamilyIPv4, false)
+		}
+		if r.enableIPv6 {
+			nftablesCreateExcludeDestinationIPSet(nft, table, chain, 4, "inet6_route_exclude_address_set", nftables.TableFamilyIPv6, false)
+		}
 	}
 
 	if chain.Type == nftables.ChainTypeNAT || r.tunOptions.ExcludeMPTCP {
@@ -795,7 +816,7 @@ func (r *autoRedirect) nftablesCreateMark(nft *nftables.Conn, table *nftables.Ta
 		Exprs: slices.Concat(
 			r.nftablesMarkSet(false, r.tunOptions.AutoRedirectInputMark),
 			[]expr.Any{&expr.Counter{}},
-			r.nftablesMarkMatch(true, expr.CmpOpNeq, r.tunFlowMark()),
+			r.nftablesMarkMatch(true, expr.CmpOpNeq, r.tunFlowMark),
 			r.nftablesMarkSet(true, r.tunOptions.AutoRedirectInputMark),
 		),
 	})

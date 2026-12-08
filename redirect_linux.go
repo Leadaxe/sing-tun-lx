@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -44,14 +45,16 @@ type autoRedirect struct {
 	bypassRouteTableIndex        int
 	bypassRouteAccess            sync.Mutex
 	bypassRouteActive            bool
-	bypassIncludeAddresses       []netip.Prefix
-	bypassExcludeAddresses       []netip.Prefix
+	bypassRouteDportUnsupported  bool
+	bypassAddresses              routeAddresses
 	redirectServer               *RedirectServer
 	enableIPv4                   bool
 	enableIPv6                   bool
 	iptablesPath                 string
 	ip6tablesPath                string
 	useNFTables                  bool
+	nftablesAccess               sync.Mutex
+	nftablesActive               bool
 	androidVPNService            bool
 	nfqueueHandler               *nfqueueHandler
 	preroutingReject             bool
@@ -62,13 +65,20 @@ type autoRedirect struct {
 	tproxyRouteTableIndex        int
 	redirectRouteAccess          sync.Mutex
 	redirectRoutesActive         bool
+	tunFallbackIPv4Active        bool
+	tunFallbackIPv6Active        bool
 	androidVPNServiceRuleAccess  sync.Mutex
 	androidVPNServiceRules       []*netlink.Rule
 	androidVPNServiceRulesActive bool
 	androidIngressDiscardValues  map[netip.Addr][8]byte
+	androidUIDOwnerInterfaces    map[uint32]uint32
 	dockerFirewallMonitor        *nftables.Monitor
 	dockerFirewallDone           chan struct{}
-	forwardingRestore            []sysctlState
+	outputMarkMask               uint32
+	androidMarkMask              uint32
+	ctMarkMask                   uint32
+	tunFlowMark                  uint32
+	tproxyMark                   uint32
 }
 
 func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
@@ -90,34 +100,103 @@ func NewAutoRedirect(options AutoRedirectOptions) (AutoRedirect, error) {
 		r.interfaceFinder = &networkNamespaceInterfaceFinder{control.NewDefaultInterfaceFinder(), options.TunOptions}
 	}
 	for _, mark := range []struct {
-		field        *uint32
-		defaultValue uint32
+		field               *uint32
+		defaultValue        uint32
+		androidDefaultValue uint32
 	}{
-		{&r.tunOptions.AutoRedirectInputMark, DefaultAutoRedirectInputMark},
-		{&r.tunOptions.AutoRedirectOutputMark, DefaultAutoRedirectOutputMark},
-		{&r.tunOptions.AutoRedirectResetMark, DefaultAutoRedirectResetMark},
-		{&r.tunOptions.AutoRedirectTProxyMark, DefaultAutoRedirectTProxyMark},
+		{&r.tunOptions.AutoRedirectInputMark, DefaultAutoRedirectInputMark, DefaultAutoRedirectInputMarkAndroid},
+		{&r.tunOptions.AutoRedirectOutputMark, DefaultAutoRedirectOutputMark, DefaultAutoRedirectOutputMarkAndroid},
+		{&r.tunOptions.AutoRedirectResetMark, DefaultAutoRedirectResetMark, DefaultAutoRedirectResetMarkAndroid},
 	} {
-		value := effectiveMark(*mark.field, mark.defaultValue)
+		value := effectiveMark(*mark.field, mark.defaultValue, mark.androidDefaultValue)
 		if *mark.field != 0 && *mark.field != value {
 			r.logger.Warn("configured mark ", iptablesHex(*mark.field), " overlaps the fwmark bits reserved by Android and is replaced by ", iptablesHex(value))
 		}
 		*mark.field = value
 	}
+	inputMark := r.tunOptions.AutoRedirectInputMark
+	outputMark := r.tunOptions.AutoRedirectOutputMark
+	resetMark := r.tunOptions.AutoRedirectResetMark
+	if inputMark == outputMark || inputMark == resetMark || outputMark == resetMark {
+		return nil, E.New("auto_redirect marks must be distinct")
+	}
+	r.configureMarks(false)
 	err := r.initializeBackend()
 	if err != nil {
 		return nil, err
 	}
-	r.tunOptions.AutoRedirectInputMarkMask = r.packetMarkMask(r.tunOptions.AutoRedirectInputMark)
+	r.tunOptions.autoRedirectIPTablesDNS = !r.useNFTables
 	return r, nil
 }
 
+type routeAddresses struct {
+	include4        []netip.Prefix
+	include6        []netip.Prefix
+	exclude4        []netip.Prefix
+	exclude6        []netip.Prefix
+	dynamicInclude4 bool
+	dynamicInclude6 bool
+}
+
+func (r *autoRedirect) hasRouteAddressConfig() bool {
+	return len(r.tunOptions.Inet4RouteAddress) > 0 || len(r.tunOptions.Inet6RouteAddress) > 0 || r.routeAddressSet != nil
+}
+
+func (r *autoRedirect) hasRouteExcludeAddressConfig() bool {
+	return len(r.tunOptions.Inet4RouteExcludeAddress) > 0 || len(r.tunOptions.Inet6RouteExcludeAddress) > 0 || r.routeAddressSet != nil
+}
+
+func (r *autoRedirect) hasAddressFilter() bool {
+	return r.hasRouteAddressConfig() || r.hasRouteExcludeAddressConfig()
+}
+
+func (r *autoRedirect) loadRouteAddressSets() (routeAddresses, error) {
+	addresses := routeAddresses{
+		include4: slices.Clone(r.tunOptions.Inet4RouteAddress),
+		include6: slices.Clone(r.tunOptions.Inet6RouteAddress),
+		exclude4: slices.Clone(r.tunOptions.Inet4RouteExcludeAddress),
+		exclude6: slices.Clone(r.tunOptions.Inet6RouteExcludeAddress),
+	}
+	if r.routeAddressSet != nil {
+		dynamicInclude, dynamicExclude, err := r.routeAddressSet()
+		if err != nil {
+			return routeAddresses{}, E.Cause(err, "fetch route address set")
+		}
+		for _, prefix := range dynamicInclude {
+			if prefix.Addr().Is4() {
+				addresses.include4 = append(addresses.include4, prefix)
+				addresses.dynamicInclude4 = true
+			} else if prefix.Addr().Is6() {
+				addresses.include6 = append(addresses.include6, prefix)
+				addresses.dynamicInclude6 = true
+			}
+		}
+		for _, prefix := range dynamicExclude {
+			if prefix.Addr().Is4() {
+				addresses.exclude4 = append(addresses.exclude4, prefix)
+			} else if prefix.Addr().Is6() {
+				addresses.exclude6 = append(addresses.exclude6, prefix)
+			}
+		}
+	}
+	return addresses, nil
+}
+
 func (r *autoRedirect) Start() error {
+	var addresses routeAddresses
+	if r.hasAddressFilter() {
+		var err error
+		addresses, err = r.loadRouteAddressSets()
+		if err != nil {
+			return err
+		}
+	}
 	err := r.startRedirectServer()
 	if err != nil {
 		return err
 	}
-	err = r.startNFQueue()
+	r.configureMarks(r.tproxyEnabled())
+	err = r.startNFQueue(addresses)
 	if err != nil {
 		_ = r.Close()
 		return E.Cause(err, "start nfqueue")
@@ -141,12 +220,12 @@ func (r *autoRedirect) Start() error {
 		}
 		err = runInNetworkNamespace(r.tunOptions.NetNs, func() error {
 			r.cleanupNFTables()
-			setupErr := r.setupNFTables()
+			setupErr := r.setupNFTables(addresses)
 			if setupErr != nil {
 				return E.Cause(setupErr, "setup nftables")
 			}
 			if r.tunOptions.AutoRedirectMarkMode {
-				setupErr = r.setupRedirectRoutes()
+				setupErr = r.setupRedirectRoutes(addresses)
 				if setupErr != nil {
 					return E.Cause(setupErr, "setup redirect routes")
 				}
@@ -161,7 +240,7 @@ func (r *autoRedirect) Start() error {
 		return nil
 	}
 	r.cleanupIPTables()
-	err = r.setupRedirectRoutes()
+	err = r.setupRedirectRoutes(addresses)
 	if err != nil {
 		_ = r.Close()
 		return E.Cause(err, "setup redirect routes")
@@ -172,7 +251,7 @@ func (r *autoRedirect) Start() error {
 			_ = r.Close()
 			return E.Cause(err, "setup android vpn service rules")
 		}
-		r.setupBypassRoute()
+		r.setupBypassRoute(addresses)
 	}
 	err = r.setupIPTables()
 	if err != nil {
@@ -187,6 +266,39 @@ func (r *autoRedirect) Start() error {
 		}
 	})
 	return nil
+}
+
+func (r *autoRedirect) UpdateRouteAddressSet() error {
+	if !r.hasAddressFilter() {
+		return nil
+	}
+	addresses, err := r.loadRouteAddressSets()
+	if err != nil {
+		return err
+	}
+	if r.useNFTables {
+		return runInNetworkNamespace(r.tunOptions.NetNs, func() error {
+			nftErr := r.nftablesUpdateRouteAddressSet(addresses)
+			var routeErr error
+			if r.tunOptions.AutoRedirectMarkMode {
+				routeErr = r.reconcileTunFallbackRoutes(addresses)
+			}
+			return E.Errors(nftErr, routeErr)
+		})
+	}
+	if r.nfqueueHandler != nil {
+		filter, filterErr := buildNFQueueAddressFilter(addresses)
+		if filterErr != nil {
+			return filterErr
+		}
+		r.nfqueueHandler.addressFilter.Store(filter)
+	}
+	routeErr := r.reconcileTunFallbackRoutes(addresses)
+	var bypassErr error
+	if r.androidVPNService {
+		bypassErr = r.updateBypassRouteAddresses(addresses)
+	}
+	return E.Errors(routeErr, bypassErr)
 }
 
 func (r *autoRedirect) registerNetworkCallback(callback NetworkUpdateCallback) {
@@ -321,7 +433,8 @@ func (r *autoRedirect) startRedirectServer() error {
 	} else {
 		listenAddress = netip.IPv4Unspecified()
 	}
-	server := NewRedirectServer(r.ctx, r.handler, r.logger, listenAddress)
+	server := NewRedirectServer(r.ctx, r.handler, r.logger, listenAddress, r.tunOptions, r.interfaceFinder)
+	server.useNFTables = r.useNFTables
 	if r.tproxyEnabled() {
 		server.transparent = true
 		server.listenMark = r.tunOptions.AutoRedirectOutputMark
@@ -339,23 +452,50 @@ func (r *autoRedirect) startRedirectServer() error {
 
 const tcpOptionMultipathTCP = 30
 
-func (r *autoRedirect) startNFQueue() error {
-	var tproxyMark uint32
-	if r.tproxyEnabled() {
-		tproxyMark = r.tunOptions.AutoRedirectTProxyMark
-	}
+func (r *autoRedirect) startNFQueue(addresses routeAddresses) error {
 	handler := &nfqueueHandler{
-		handler:    r.handler,
-		logger:     r.logger,
-		queue:      r.effectiveNFQueue(),
-		inputMark:  r.tunOptions.AutoRedirectInputMark,
-		outputMark: r.tunOptions.AutoRedirectOutputMark,
-		resetMark:  r.tunOptions.AutoRedirectResetMark,
-		tproxyMark: tproxyMark,
-		markMask:   r.packetMarkMask,
+		handler:         r.handler,
+		tunOptions:      r.tunOptions,
+		interfaceFinder: r.interfaceFinder,
+		logger:          r.logger,
+		queue:           r.effectiveNFQueue(),
+		inputMark:       r.tunOptions.AutoRedirectInputMark,
+		outputMark:      r.tunOptions.AutoRedirectOutputMark,
+		resetMark:       r.tunOptions.AutoRedirectResetMark,
+		tproxyMark:      r.tproxyMark,
+		markMask:        r.packetMarkMask,
 		// A queue verdict leaves the whole iptables mangle hook, while nftables base chains
 		// continue on NF_ACCEPT.
 		repeatOnAccept: !r.useNFTables,
+	}
+	if !r.useNFTables {
+		if r.tunOptions.DNSModeOrDefault() == DNSModeHijack {
+			if r.enableIPv4 {
+				dns4, err := r.tunOptions.Inet4DNSAddress()
+				if err != nil {
+					return err
+				}
+				if len(dns4) > 0 {
+					handler.dnsServer4 = dns4[0]
+				}
+			}
+			if r.enableIPv6 {
+				dns6, err := r.tunOptions.Inet6DNSAddress()
+				if err != nil {
+					return err
+				}
+				if len(dns6) > 0 {
+					handler.dnsServer6 = dns6[0]
+				}
+			}
+		}
+		if r.hasAddressFilter() {
+			filter, err := buildNFQueueAddressFilter(addresses)
+			if err != nil {
+				return err
+			}
+			handler.addressFilter.Store(filter)
+		}
 	}
 	err := runInNetworkNamespace(r.tunOptions.NetNs, handler.Start)
 	if err != nil {
@@ -399,7 +539,6 @@ func (r *autoRedirect) Close() error {
 	}
 	if r.useNFTables {
 		_ = runInNetworkNamespace(r.tunOptions.NetNs, func() error {
-			r.restoreForwarding()
 			r.cleanupNFTables()
 			r.cleanupRedirectRoutes()
 			return nil
@@ -409,7 +548,6 @@ func (r *autoRedirect) Close() error {
 			r.ownedNetworkMonitor = false
 		}
 	} else {
-		r.restoreForwarding()
 		r.unregisterNetworkCallback()
 		r.cleanupIPTables()
 		r.cleanupRedirectRoutes()
@@ -482,25 +620,97 @@ const (
 	androidNetIDMask                 = 0xFFFF
 )
 
-func (r *autoRedirect) effectiveMarkMask() uint32 {
-	return r.tunOptions.AutoRedirectInputMark | r.tunOptions.AutoRedirectOutputMark | r.tunOptions.AutoRedirectResetMark | r.tunOptions.AutoRedirectTProxyMark
+func autoRedirectOutputMarkMask(inputMark uint32, outputMark uint32, resetMark uint32) uint32 {
+	mask := outputMark
+	for _, other := range []uint32{inputMark, resetMark} {
+		if other&mask == outputMark {
+			diff := other ^ outputMark
+			mask |= diff & -diff
+		}
+	}
+	return mask
+}
+
+func (r *autoRedirect) configureMarks(enableTProxy bool) {
+	inputMark := r.tunOptions.AutoRedirectInputMark
+	outputMark := r.tunOptions.AutoRedirectOutputMark
+	resetMark := r.tunOptions.AutoRedirectResetMark
+	ctMarkMask := inputMark | outputMark
+	tunFlowMark := ctMarkMask
+	if tunFlowMark == inputMark {
+		tunFlowMark = ctMarkMask &^ outputMark
+	} else if tunFlowMark == outputMark {
+		tunFlowMark = ctMarkMask &^ inputMark
+	}
+	var tproxyMark uint32
+	if runtime.GOOS == "android" {
+		androidMarkMask := inputMark | outputMark | resetMark
+		if enableTProxy {
+			freeBits := ^uint32(androidReservedMarkMask)
+			for bit := uint32(1); bit != 0; bit <<= 1 {
+				if freeBits&bit != 0 && androidMarkMask&bit == 0 {
+					tproxyMark = bit
+					break
+				}
+			}
+			if tproxyMark == 0 {
+				for candidate := freeBits; candidate != 0; candidate = (candidate - 1) & freeBits {
+					if candidate != inputMark && candidate != outputMark && candidate != resetMark && candidate != tunFlowMark {
+						tproxyMark = candidate
+						break
+					}
+				}
+			}
+			androidMarkMask |= tproxyMark
+			ctMarkMask |= tproxyMark
+		}
+		r.androidMarkMask = androidMarkMask
+	} else {
+		outputMarkMask := autoRedirectOutputMarkMask(inputMark, outputMark, resetMark)
+		if enableTProxy {
+			valid := func(candidate uint32) bool {
+				return candidate != 0 &&
+					candidate != inputMark &&
+					candidate != outputMark &&
+					candidate != resetMark &&
+					candidate != tunFlowMark &&
+					candidate&outputMarkMask != outputMark
+			}
+			for bit := uint32(1); bit != 0 && tproxyMark == 0; bit <<= 1 {
+				if ctMarkMask&bit == 0 {
+					continue
+				}
+				if valid(bit) {
+					tproxyMark = bit
+				} else if valid(ctMarkMask &^ bit) {
+					tproxyMark = ctMarkMask &^ bit
+				}
+			}
+			if tproxyMark == 0 {
+				for bit := uint32(1); bit != 0; bit <<= 1 {
+					if ctMarkMask&bit == 0 && valid(bit) {
+						tproxyMark = bit
+						ctMarkMask |= bit
+						break
+					}
+				}
+			}
+		}
+		r.outputMarkMask = outputMarkMask
+	}
+	r.ctMarkMask = ctMarkMask
+	r.tunFlowMark = tunFlowMark
+	r.tproxyMark = tproxyMark
 }
 
 func (r *autoRedirect) packetMarkMask(mark uint32) uint32 {
-	if (r.useNFTables || runtime.GOOS != "android") && (mark == r.tunOptions.AutoRedirectInputMark || mark == r.tunOptions.AutoRedirectResetMark) {
-		return math.MaxUint32
+	if runtime.GOOS == "android" {
+		return r.androidMarkMask
 	}
-	return r.effectiveMarkMask()
-}
-
-func (r *autoRedirect) tunFlowMark() uint32 {
-	options := r.tunOptions
-	for _, mark := range []uint32{r.effectiveMarkMask(), options.AutoRedirectResetMark} {
-		if mark != options.AutoRedirectInputMark && mark != options.AutoRedirectOutputMark && mark != options.AutoRedirectTProxyMark {
-			return mark
-		}
+	if mark == r.tunOptions.AutoRedirectOutputMark {
+		return r.outputMarkMask
 	}
-	return options.AutoRedirectInputMark
+	return math.MaxUint32
 }
 
 func (r *autoRedirect) effectiveNFQueue() uint16 {
@@ -514,43 +724,39 @@ func (r *autoRedirect) shouldSkipOutputChain() bool {
 	return len(r.tunOptions.IncludeInterface) > 0 && !common.Contains(r.tunOptions.IncludeInterface, "lo") || common.Contains(r.tunOptions.ExcludeInterface, "lo")
 }
 
-type sysctlState struct {
-	path  string
-	value string
-}
-
 func (r *autoRedirect) enableForwarding() {
 	if runtime.GOOS == "android" {
 		return
 	}
-	enable := func(path string, prepare func() []sysctlState) {
+	write := func(path string, value string, prepare func()) {
 		content, err := os.ReadFile(path)
 		if err != nil {
 			r.logger.Debug(E.Cause(err, "read ", path))
 			return
 		}
-		value := strings.TrimSpace(string(content))
-		if value == "1" {
+		if strings.TrimSpace(string(content)) == value {
 			return
 		}
-		var prepared []sysctlState
 		if prepare != nil {
-			prepared = prepare()
+			prepare()
 		}
-		err = os.WriteFile(path, []byte("1"), 0o644)
+		err = os.WriteFile(path, []byte(value), 0o644)
 		if err != nil {
-			r.logger.Warn(E.Cause(err, "enable ", path))
-			restoreSysctl(prepared)
-			return
+			r.logger.Warn(E.Cause(err, "write ", path))
 		}
-		r.forwardingRestore = append(r.forwardingRestore, sysctlState{path: path, value: value})
-		r.forwardingRestore = append(r.forwardingRestore, prepared...)
 	}
 	if r.enableIPv4 {
-		enable("/proc/sys/net/ipv4/ip_forward", nil)
+		write("/proc/sys/net/ipv4/ip_forward", "1", nil)
+		entries, err := os.ReadDir("/proc/sys/net/ipv4/conf")
+		if err != nil {
+			r.logger.Debug(E.Cause(err, "read /proc/sys/net/ipv4/conf"))
+		}
+		for _, entry := range entries {
+			write("/proc/sys/net/ipv4/conf/"+entry.Name()+"/rp_filter", "0", nil)
+		}
 	}
 	if r.enableIPv6 {
-		enable("/proc/sys/net/ipv6/conf/all/forwarding", r.overruleAcceptRA)
+		write("/proc/sys/net/ipv6/conf/all/forwarding", "1", r.overruleAcceptRA)
 	}
 }
 
@@ -560,13 +766,12 @@ func (r *autoRedirect) enableForwarding() {
 // (addrconf_fixup_forwarding), after which ipv6_accept_ra() requires
 // accept_ra=2; raise interfaces left at the host default of 1 beforehand so
 // SLAAC default routes survive.
-func (r *autoRedirect) overruleAcceptRA() []sysctlState {
+func (r *autoRedirect) overruleAcceptRA() {
 	entries, err := os.ReadDir("/proc/sys/net/ipv6/conf")
 	if err != nil {
 		r.logger.Debug(E.Cause(err, "read /proc/sys/net/ipv6/conf"))
-		return nil
+		return
 	}
-	var restore []sysctlState
 	for _, entry := range entries {
 		if entry.Name() == "all" {
 			continue
@@ -576,27 +781,12 @@ func (r *autoRedirect) overruleAcceptRA() []sysctlState {
 		if err != nil {
 			continue
 		}
-		value := strings.TrimSpace(string(content))
-		if value != "1" {
+		if strings.TrimSpace(string(content)) != "1" {
 			continue
 		}
 		err = os.WriteFile(path, []byte("2"), 0o644)
 		if err != nil {
 			r.logger.Debug(E.Cause(err, "overrule ", path))
-			continue
 		}
-		restore = append(restore, sysctlState{path: path, value: value})
-	}
-	return restore
-}
-
-func (r *autoRedirect) restoreForwarding() {
-	restoreSysctl(r.forwardingRestore)
-	r.forwardingRestore = nil
-}
-
-func restoreSysctl(states []sysctlState) {
-	for _, state := range states {
-		_ = os.WriteFile(state.path, []byte(state.value), 0o644)
 	}
 }
