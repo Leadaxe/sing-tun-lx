@@ -11,6 +11,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os/exec"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -41,9 +43,12 @@ func setSpliceIdleTimeout(t *testing.T, timeout time.Duration) {
 	t.Cleanup(func() { SpliceHalfCloseIdleTimeout = previous })
 }
 
-func newIdleSplice(t *testing.T, fixture *kernelStackFixture) *idleSplice {
+func newIdleSplice(t *testing.T, fixture *kernelStackFixture, prepare ...func(*GoConn)) *idleSplice {
 	t.Helper()
 	client, conn := fixture.pair(t, false)
+	for _, function := range prepare {
+		function(conn)
+	}
 	client.SetDeadline(time.Now().Add(30 * time.Second))
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -477,4 +482,66 @@ func TestGoHalfCloseRouteParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitKernelReset(t, client, time.Second)
+}
+
+// The application finished, the remote keeps sending, and the application
+// stops acknowledging: the transmit buffer of the stack is full of data in
+// flight, the read from the socket is stalled and more of the answer waits in
+// the socket. The limit must reset the application, not hand it a clean EOF
+// on a cut answer. The application's acknowledgements are dropped with
+// iptables (the test runs as root); the retransmit limit of the stack would
+// reset only after about 76 s.
+func TestGoSpliceHalfCloseStalledReadResets(t *testing.T) {
+	const timeout = time.Second
+	setSpliceIdleTimeout(t, timeout)
+	fixture := newKernelStackFixture(t, kernelStackConfig{mtu: 1500})
+	s := newIdleSplice(t, fixture, func(conn *GoConn) {
+		err := conn.SetWriteBuffer(64 << 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	s.client.SetDeadline(time.Now().Add(time.Minute))
+	s.peer.SetDeadline(time.Now().Add(time.Minute))
+	err := s.client.CloseWrite()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One continuous answer: the first 8 MiB grow the congestion window past
+	// the 64 KiB buffer, then the acknowledgements stop and the whole buffer is
+	// left in flight.
+	go s.peer.Write(kernelPayload(64<<20, 239))
+	_, err = io.ReadFull(s.client, make([]byte, 8<<20))
+	if err != nil {
+		t.Fatal("warm-up:", err)
+	}
+	rule := []string{"OUTPUT", "-o", fixture.options.Name, "-p", "tcp", "--sport", strconv.Itoa(s.client.LocalAddr().(*net.TCPAddr).Port), "-j", "DROP"}
+	output, err := exec.Command("iptables", append([]string{"-w", "-I"}, rule...)...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("iptables: %v: %s", err, output)
+	}
+	t.Cleanup(func() { exec.Command("iptables", append([]string{"-w", "-D"}, rule...)...).Run() })
+	type readResult struct {
+		n   int64
+		err error
+	}
+	read := make(chan readResult, 1)
+	go func() {
+		n, err := io.Copy(io.Discard, s.client)
+		read <- readResult{n, err}
+	}()
+	closeErr, _ := s.waitClose(t, 10*time.Second)
+	if !errors.Is(closeErr, net.ErrClosed) {
+		t.Fatalf("closed with %v, want the idle error", closeErr)
+	}
+	select {
+	case result := <-read:
+		if result.err == nil {
+			t.Fatalf("the application read a clean EOF after %d of the remaining bytes while the remote never finished", result.n)
+		}
+		t.Logf("the application got %d more bytes, then %v", result.n, result.err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the application saw neither EOF nor a reset")
+	}
+	s.checkCounterArrays(t)
 }

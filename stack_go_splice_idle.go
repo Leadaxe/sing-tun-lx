@@ -81,6 +81,9 @@ func (e *goEngine) spliceIdleExpire(conn *GoConn, splice *goSpliceStream, now in
 		e.wheel.schedule(&idle.node, deadline)
 		return
 	}
+	if e.spliceIdleDrain(conn, splice) {
+		return
+	}
 	finished, waiting := "upload", "download"
 	if !idle.uploadFirst {
 		finished, waiting = "download", "upload"
@@ -89,8 +92,32 @@ func (e *goEngine) spliceIdleExpire(conn *GoConn, splice *goSpliceStream, now in
 	e.spliceIdleClose(conn, splice)
 }
 
+// spliceIdleDrain reads what reached the socket after the last read event
+// before a FIN could go out: data there is activity, an EOF there is a normal
+// finish. It reports whether the limit was pushed back or the splice is gone.
+func (e *goEngine) spliceIdleDrain(conn *GoConn, splice *goSpliceStream) bool {
+	if !splice.idle.uploadFirst || splice.downloadClosed || splice.readStalled || conn.dead {
+		return false
+	}
+	last := splice.idle.last
+	e.spliceReadPeer(conn)
+	if conn.splice != splice {
+		return true
+	}
+	if splice.idle.last == last && !splice.downloadClosed {
+		return false
+	}
+	splice.idle.last = e.coarseTime.Load()
+	e.wheel.schedule(&splice.idle.node, splice.idle.last+splice.idle.timeout)
+	return true
+}
+
+// spliceIdleClose sends the application a FIN only when it got everything the
+// remote sent: nothing can wait in the socket and nothing is left unsent. A
+// read stalled on a full transmit buffer may leave data in the socket, so that
+// gets a reset, as does a tail the FIN would have to wait behind.
 func (e *goEngine) spliceIdleClose(conn *GoConn, splice *goSpliceStream) {
-	if splice.idle.uploadFirst && !splice.downloadClosed && !conn.dead {
+	if splice.idle.uploadFirst && !splice.downloadClosed && !conn.dead && !splice.readStalled {
 		splice.downloadClosed = true
 		conn.finPending = true
 		e.maybeSendFin(conn)
