@@ -147,11 +147,46 @@ func awaitKernelTCPState(t *testing.T, conn *net.TCPConn, state uint8, within ti
 	}
 }
 
+// kernelSocketError reads (and clears) SO_ERROR of the client socket: a
+// reset leaves EPIPE or ECONNRESET there, a FIN leaves nothing.
+func kernelSocketError(t *testing.T, conn *net.TCPConn) int {
+	t.Helper()
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		value      int
+		controlErr error
+	)
+	err = raw.Control(func(fd uintptr) {
+		value, controlErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_ERROR)
+	})
+	if err == nil {
+		err = controlErr
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return value
+}
+
+// A socket in CLOSE_WAIT that the test does not close itself only reaches
+// CLOSE through a reset. (A clean close cannot be told by the state: Linux
+// hands a socket entering TIME_WAIT over to a timewait socket and moves the
+// full one to CLOSE too, so the clean case is checked by the read and SO_ERROR.)
 const (
-	kernelTCPTimeWait  = 6
 	kernelTCPClose     = 7
 	kernelTCPCloseWait = 8
 )
+
+func awaitKernelReset(t *testing.T, conn *net.TCPConn, within time.Duration) {
+	t.Helper()
+	awaitKernelTCPState(t, conn, kernelTCPClose, within)
+	if errno := kernelSocketError(t, conn); errno != int(unix.EPIPE) && errno != int(unix.ECONNRESET) {
+		t.Fatalf("client socket closed with SO_ERROR %d, want a reset", errno)
+	}
+}
 
 func assertClosedAfter(t *testing.T, closedAt time.Time, start time.Time, timeout time.Duration) {
 	t.Helper()
@@ -193,7 +228,9 @@ func TestGoSpliceHalfCloseClientFinishedSilentPeer(t *testing.T) {
 	if err != nil || len(data) != 0 {
 		t.Fatalf("client read %q, %v, want a clean EOF", data, err)
 	}
-	awaitKernelTCPState(t, s.client, kernelTCPTimeWait, time.Second)
+	if errno := kernelSocketError(t, s.client); errno != 0 {
+		t.Fatalf("client socket SO_ERROR %d after the close, want a clean FIN", errno)
+	}
 	s.checkCounterArrays(t)
 	if s.upload.Load() != int64(len("request")) {
 		t.Fatalf("upload counter %d", s.upload.Load())
@@ -249,7 +286,7 @@ func TestGoSpliceHalfClosePeerFinishedSilentClient(t *testing.T) {
 		t.Fatalf("closed with %v, want the idle error", closeErr)
 	}
 	assertClosedAfter(t, closedAt, start, timeout)
-	awaitKernelTCPState(t, s.client, kernelTCPClose, time.Second)
+	awaitKernelReset(t, s.client, time.Second)
 	s.checkCounterArrays(t)
 }
 
@@ -439,5 +476,5 @@ func TestGoHalfCloseRouteParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	awaitKernelTCPState(t, client, kernelTCPClose, time.Second)
+	awaitKernelReset(t, client, time.Second)
 }
