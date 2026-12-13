@@ -29,6 +29,14 @@ import (
 // when a connection gets half-closed.
 var SpliceHalfCloseIdleTimeout = 2 * time.Minute
 
+// goSpliceIdleSettle is the first check after arming. Activity by delivery is
+// a snapshot of the application-acknowledged offset at each check, not a
+// record per ACK, so the acknowledgements of the tail and the FIN that come
+// right after the half-close would otherwise count as activity at the check
+// one limit later and double the limit. The early check takes them in at
+// once; it never brings the close forward.
+const goSpliceIdleSettle = int64(time.Second)
+
 var errGoSpliceHalfCloseIdle = E.Cause(net.ErrClosed, "go: half-closed connection idle")
 
 type goSpliceIdle struct {
@@ -57,7 +65,7 @@ func (e *goEngine) spliceIdleArm(conn *GoConn) {
 	splice.options.ReadCounters = goAppendCounter(splice.options.ReadCounters, touch)
 	splice.options.WriteCounters = goAppendCounter(splice.options.WriteCounters, touch)
 	splice.idle = idle
-	e.wheel.schedule(&idle.node, now+idle.timeout)
+	e.wheel.schedule(&idle.node, now+min(goSpliceIdleSettle, idle.timeout/4))
 }
 
 // goAppendCounter never writes into the array of the caller: the lists come

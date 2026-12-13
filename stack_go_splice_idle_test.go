@@ -264,8 +264,11 @@ func TestGoSpliceHalfCloseClientClosedSilentPeer(t *testing.T) {
 
 // The remote finished, the application stays open and silent: after the
 // limit the application gets a reset; what was delivered before is read.
+//
+// The acknowledgements of the tail come right after the limit is armed; they
+// must not push the close to two limits.
 func TestGoSpliceHalfClosePeerFinishedSilentClient(t *testing.T) {
-	const timeout = 300 * time.Millisecond
+	const timeout = 2 * time.Second
 	setSpliceIdleTimeout(t, timeout)
 	fixture := newKernelStackFixture(t, kernelStackConfig{mtu: 1500})
 	s := newIdleSplice(t, fixture)
@@ -291,6 +294,11 @@ func TestGoSpliceHalfClosePeerFinishedSilentClient(t *testing.T) {
 		t.Fatalf("closed with %v, want the idle error", closeErr)
 	}
 	assertClosedAfter(t, closedAt, start, timeout)
+	// The early check runs a quarter limit after arming: the close comes at
+	// most that much past the limit, not a whole limit later.
+	if elapsed := closedAt.Sub(start); elapsed > timeout+timeout/4+500*time.Millisecond {
+		t.Fatalf("closed %v after the remote finished, limit %v: the acknowledged tail counted as activity a limit later", elapsed, timeout)
+	}
 	awaitKernelReset(t, s.client, time.Second)
 	s.checkCounterArrays(t)
 }
