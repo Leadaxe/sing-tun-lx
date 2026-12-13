@@ -126,6 +126,7 @@ type goSpliceStream struct {
 	readStalled    bool
 	uploadClosed   bool
 	downloadClosed bool
+	idle           *goSpliceIdle // lx: idle limit after a half-close (SPEC 186)
 }
 
 func (c *GoConn) Splice(owner SpliceSocket, options SpliceOptions) bool {
@@ -235,6 +236,7 @@ func (e *goEngine) spliceDetach(conn *GoConn, err error) {
 		e.spliceUnlinkDirty(conn)
 	}
 	conn.splice = nil
+	e.spliceIdleStop(splice) // lx: drop the half-close idle timer (SPEC 186)
 	e.platformIO.unregisterSocket(&splice.socket)
 	e.releaseSpliceToken(splice.token)
 	e.spliceRelease(splice, err)
@@ -378,6 +380,7 @@ func (e *goEngine) spliceCheckUpload(conn *GoConn) {
 	}
 	splice.socket.shutdownWrite()
 	splice.uploadClosed = true
+	e.spliceIdleArm(conn) // lx: half-closed, start the idle limit (SPEC 186)
 	e.spliceMaybeFinish(conn)
 }
 
@@ -428,6 +431,7 @@ func (e *goEngine) spliceReadPeer(conn *GoConn) {
 				return
 			}
 			conn.finPending = true
+			e.spliceIdleArm(conn) // lx: half-closed, start the idle limit (SPEC 186)
 		case errno == 0:
 			if conn.inspection.active() && !e.inspectChain(conn, &conn.transmitStore.chain, buffered, n, true) {
 				conn.transmitStore.shrinkReserve(buffered)

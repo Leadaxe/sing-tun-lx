@@ -1,0 +1,443 @@
+//go:build linux && !android
+
+package tun
+
+// lx: tests of the idle limit of a half-closed spliced connection
+// (stack_go_splice_idle.go, sing-box-lx SPEC 186). They need the kernel TUN
+// fixture, so root: go test -exec sudo -run 'TestGoSpliceHalfClose|TestGoHalfCloseRouteParity'.
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"net"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	N "github.com/sagernet/sing/common/network"
+
+	"golang.org/x/sys/unix"
+)
+
+type idleSplice struct {
+	client     *net.TCPConn
+	peer       *net.TCPConn
+	closed     chan error
+	closeCount atomic.Int32
+	closedAt   atomic.Int64
+	upload     atomic.Int64
+	download   atomic.Int64
+	readBase   []N.CountFunc
+	writeBase  []N.CountFunc
+}
+
+// setSpliceIdleTimeout must run before the fixture is created: its restore
+// then runs after the stack has stopped.
+func setSpliceIdleTimeout(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	previous := SpliceHalfCloseIdleTimeout
+	SpliceHalfCloseIdleTimeout = timeout
+	t.Cleanup(func() { SpliceHalfCloseIdleTimeout = previous })
+}
+
+func newIdleSplice(t *testing.T, fixture *kernelStackFixture) *idleSplice {
+	t.Helper()
+	client, conn := fixture.pair(t, false)
+	client.SetDeadline(time.Now().Add(30 * time.Second))
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	remote, err := net.DialTCP("tcp4", nil, listener.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { remote.Close() })
+	peer, err := listener.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { peer.Close() })
+	peer.SetDeadline(time.Now().Add(30 * time.Second))
+	s := &idleSplice{client: client, peer: peer, closed: make(chan error, 4)}
+	// Spare capacity on purpose: the limit must not append its counter into
+	// the array of the caller (sing-box passes lists shared with its own
+	// traffic counters).
+	s.readBase = make([]N.CountFunc, 1, 8)
+	s.readBase[0] = func(n int64) { s.upload.Add(n) }
+	s.writeBase = make([]N.CountFunc, 1, 8)
+	s.writeBase[0] = func(n int64) { s.download.Add(n) }
+	spliced := conn.Splice(&kernelSocket{TCPConn: remote}, SpliceOptions{
+		ReadCounters:  s.readBase[:1],
+		WriteCounters: s.writeBase[:1],
+		OnClose: func(err error) {
+			s.closedAt.Store(time.Now().UnixNano())
+			s.closeCount.Add(1)
+			s.closed <- err
+		},
+	})
+	if !spliced {
+		t.Fatal("splice refused")
+	}
+	return s
+}
+
+func (s *idleSplice) waitClose(t *testing.T, within time.Duration) (error, time.Time) {
+	t.Helper()
+	select {
+	case err := <-s.closed:
+		return err, time.Unix(0, s.closedAt.Load())
+	case <-time.After(within):
+		t.Fatalf("splice not closed within %v", within)
+		return nil, time.Time{}
+	}
+}
+
+func (s *idleSplice) checkCounterArrays(t *testing.T) {
+	t.Helper()
+	for index, counter := range s.readBase[1:cap(s.readBase)] {
+		if counter != nil {
+			t.Fatalf("idle limit wrote into the read counter array of the caller at %d", index+1)
+		}
+	}
+	for index, counter := range s.writeBase[1:cap(s.writeBase)] {
+		if counter != nil {
+			t.Fatalf("idle limit wrote into the write counter array of the caller at %d", index+1)
+		}
+	}
+}
+
+func kernelTCPState(t *testing.T, conn *net.TCPConn) uint8 {
+	t.Helper()
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		info       *unix.TCPInfo
+		controlErr error
+	)
+	err = raw.Control(func(fd uintptr) {
+		info, controlErr = unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
+	})
+	if err == nil {
+		err = controlErr
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.State
+}
+
+// awaitKernelTCPState polls the client socket until it reaches state.
+func awaitKernelTCPState(t *testing.T, conn *net.TCPConn, state uint8, within time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for {
+		current := kernelTCPState(t, conn)
+		if current == state {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("client TCP state %d, want %d within %v", current, state, within)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+const (
+	kernelTCPTimeWait  = 6
+	kernelTCPClose     = 7
+	kernelTCPCloseWait = 8
+)
+
+func assertClosedAfter(t *testing.T, closedAt time.Time, start time.Time, timeout time.Duration) {
+	t.Helper()
+	elapsed := closedAt.Sub(start)
+	if elapsed < timeout-20*time.Millisecond {
+		t.Fatalf("closed %v after the last activity, before the limit %v", elapsed, timeout)
+	}
+	if elapsed > timeout+time.Second {
+		t.Fatalf("closed %v after the last activity, limit %v", elapsed, timeout)
+	}
+}
+
+// The application finished its direction (shutdown), the remote stays open
+// and silent: after the limit the application reads a clean EOF.
+func TestGoSpliceHalfCloseClientFinishedSilentPeer(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+	setSpliceIdleTimeout(t, timeout)
+	fixture := newKernelStackFixture(t, kernelStackConfig{mtu: 1500})
+	s := newIdleSplice(t, fixture)
+	_, err := s.client.Write([]byte("request"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = s.client.CloseWrite()
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	data, err := io.ReadAll(s.peer)
+	if err != nil || string(data) != "request" {
+		t.Fatalf("remote read %q, %v", data, err)
+	}
+	closeErr, closedAt := s.waitClose(t, 5*time.Second)
+	if closeErr != nil {
+		t.Fatalf("closed with %v, want a clean finish", closeErr)
+	}
+	assertClosedAfter(t, closedAt, start, timeout)
+	data, err = io.ReadAll(s.client)
+	if err != nil || len(data) != 0 {
+		t.Fatalf("client read %q, %v, want a clean EOF", data, err)
+	}
+	awaitKernelTCPState(t, s.client, kernelTCPTimeWait, time.Second)
+	s.checkCounterArrays(t)
+	if s.upload.Load() != int64(len("request")) {
+		t.Fatalf("upload counter %d", s.upload.Load())
+	}
+}
+
+// The application closed its socket entirely (the stand case).
+func TestGoSpliceHalfCloseClientClosedSilentPeer(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+	setSpliceIdleTimeout(t, timeout)
+	fixture := newKernelStackFixture(t, kernelStackConfig{mtu: 1500})
+	s := newIdleSplice(t, fixture)
+	err := s.client.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_, err = io.ReadAll(s.peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, closedAt := s.waitClose(t, 5*time.Second)
+	assertClosedAfter(t, closedAt, start, timeout)
+	s.checkCounterArrays(t)
+}
+
+// The remote finished, the application stays open and silent: after the
+// limit the application gets a reset; what was delivered before is read.
+func TestGoSpliceHalfClosePeerFinishedSilentClient(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+	setSpliceIdleTimeout(t, timeout)
+	fixture := newKernelStackFixture(t, kernelStackConfig{mtu: 1500})
+	s := newIdleSplice(t, fixture)
+	payload := kernelPayload(1024, 211)
+	_, err := s.peer.Write(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = s.peer.CloseWrite()
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	data, err := io.ReadAll(s.client)
+	if err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("client read %d bytes, %v", len(data), err)
+	}
+	if state := kernelTCPState(t, s.client); state != kernelTCPCloseWait {
+		t.Fatalf("client TCP state %d before the limit, want CLOSE_WAIT", state)
+	}
+	closeErr, closedAt := s.waitClose(t, 5*time.Second)
+	if !errors.Is(closeErr, net.ErrClosed) {
+		t.Fatalf("closed with %v, want the idle error", closeErr)
+	}
+	assertClosedAfter(t, closedAt, start, timeout)
+	awaitKernelTCPState(t, s.client, kernelTCPClose, time.Second)
+	s.checkCounterArrays(t)
+}
+
+// Bytes after the half-close keep the connection; it closes one limit after
+// the last of them.
+func TestGoSpliceHalfCloseDataKeepsAlive(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+	setSpliceIdleTimeout(t, timeout)
+	fixture := newKernelStackFixture(t, kernelStackConfig{mtu: 1500})
+	s := newIdleSplice(t, fixture)
+	err := s.client.CloseWrite()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const chunks = 16
+	var last time.Time
+	for index := range chunks {
+		time.Sleep(timeout / 4)
+		_, err = s.peer.Write([]byte{byte(index)})
+		if err != nil {
+			t.Fatalf("write %d: %v", index, err)
+		}
+		last = time.Now()
+	}
+	_, closedAt := s.waitClose(t, 5*time.Second)
+	assertClosedAfter(t, closedAt, last, timeout)
+	data, err := io.ReadAll(s.client)
+	if err != nil || len(data) != chunks {
+		t.Fatalf("client read %d of %d bytes, %v", len(data), chunks, err)
+	}
+	if s.download.Load() != chunks {
+		t.Fatalf("download counter %d", s.download.Load())
+	}
+	s.checkCounterArrays(t)
+}
+
+// The remote sent a lot and finished; the application reads it slower than
+// twice the limit. Delivery counts as activity: every byte arrives, no reset.
+func TestGoSpliceHalfCloseSlowReader(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+	setSpliceIdleTimeout(t, timeout)
+	fixture := newKernelStackFixture(t, kernelStackConfig{mtu: 1500, socketBuffer: 16 << 10})
+	s := newIdleSplice(t, fixture)
+	payload := kernelPayload(4<<20, 223)
+	written := make(chan error, 1)
+	go func() {
+		_, err := s.peer.Write(payload)
+		if err == nil {
+			err = s.peer.CloseWrite()
+		}
+		written <- err
+	}()
+	received := make([]byte, 0, len(payload))
+	chunk := make([]byte, 4096)
+	started := time.Now()
+	for {
+		n, err := s.client.Read(chunk)
+		received = append(received, chunk[:n]...)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("client read after %d bytes: %v", len(received), err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !bytes.Equal(received, payload) {
+		t.Fatalf("client received %d of %d bytes", len(received), len(payload))
+	}
+	if err := <-written; err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(started); elapsed < 2*timeout {
+		t.Fatalf("read took %v, the test needs longer than %v", elapsed, 2*timeout)
+	}
+	s.waitClose(t, 5*time.Second)
+	s.checkCounterArrays(t)
+}
+
+// Both directions finished but the FIN to the application is stuck behind
+// data it does not read: the limit still applies.
+func TestGoSpliceHalfCloseBothFinishedStuck(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+	setSpliceIdleTimeout(t, timeout)
+	fixture := newKernelStackFixture(t, kernelStackConfig{mtu: 1500, socketBuffer: 16 << 10})
+	s := newIdleSplice(t, fixture)
+	err := s.client.CloseWrite()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.peer.Write(kernelPayload(256<<10, 227))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = s.peer.CloseWrite()
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeErr, _ := s.waitClose(t, 5*time.Second)
+	if !errors.Is(closeErr, net.ErrClosed) {
+		t.Fatalf("closed with %v, want the idle error", closeErr)
+	}
+	s.checkCounterArrays(t)
+}
+
+// Both sides finish on their own: nothing changes, the limit never fires.
+func TestGoSpliceHalfCloseNormalClose(t *testing.T) {
+	const timeout = 2 * time.Second
+	setSpliceIdleTimeout(t, timeout)
+	fixture := newKernelStackFixture(t, kernelStackConfig{mtu: 1500})
+	s := newIdleSplice(t, fixture)
+	start := time.Now()
+	err := kernelTransfer(s.client, s.peer, kernelPayload(64<<10, 229), false)
+	if err != nil {
+		t.Fatal("upload:", err)
+	}
+	err = kernelTransfer(s.peer, s.client, kernelPayload(64<<10, 233), false)
+	if err != nil {
+		t.Fatal("download:", err)
+	}
+	closeErr, closedAt := s.waitClose(t, time.Second)
+	if closeErr != nil {
+		t.Fatalf("closed with %v, want a clean finish", closeErr)
+	}
+	if closedAt.Sub(start) > timeout/2 {
+		t.Fatalf("normal close took %v", closedAt.Sub(start))
+	}
+	time.Sleep(timeout + 300*time.Millisecond)
+	if count := s.closeCount.Load(); count != 1 {
+		t.Fatalf("OnClose called %d times", count)
+	}
+	s.checkCounterArrays(t)
+}
+
+// The second direction finishes right around the limit: OnClose runs once.
+func TestGoSpliceHalfCloseRace(t *testing.T) {
+	const timeout = 100 * time.Millisecond
+	setSpliceIdleTimeout(t, timeout)
+	fixture := newKernelStackFixture(t, kernelStackConfig{mtu: 1500})
+	for round := range 30 {
+		s := newIdleSplice(t, fixture)
+		err := s.client.CloseWrite()
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(timeout - 10*time.Millisecond + time.Duration(round%5)*5*time.Millisecond)
+		s.peer.CloseWrite()
+		s.waitClose(t, 5*time.Second)
+		time.Sleep(2 * timeout)
+		if count := s.closeCount.Load(); count != 1 {
+			t.Fatalf("round %d: OnClose called %d times", round, count)
+		}
+		s.checkCounterArrays(t)
+	}
+}
+
+// Parity with the first part of SPEC 186, where sing-box copies the
+// connection itself (route, no splice) and the go stack is the inbound:
+// the remote finished, route made CloseWrite on the GoConn
+// (finishConnectionCopy → N.CloseWrite), the application stayed silent, and
+// after the limit route closes the GoConn (expire → common.Close). The limit
+// is two minutes, more than the 60s orphaned FIN_WAIT_2 timeout of the
+// stack, so the Close arrives with FIN_WAIT_2 older than that and the stack
+// resets the application at once (handleCloseRequest → armKeepalive →
+// expireKeepalive → sendReset). This test waits the full 60s to show it.
+func TestGoHalfCloseRouteParity(t *testing.T) {
+	fixture := newKernelStackFixture(t, kernelStackConfig{mtu: 1500})
+	client, conn := fixture.pair(t, false)
+	client.SetDeadline(time.Now().Add(2 * time.Minute))
+	_, err := conn.Write([]byte("response"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = conn.CloseWrite()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(client)
+	if err != nil || string(data) != "response" {
+		t.Fatalf("client read %q, %v", data, err)
+	}
+	time.Sleep(goFinWait2Timeout + time.Second)
+	if state := kernelTCPState(t, client); state != kernelTCPCloseWait {
+		t.Fatalf("client TCP state %d before Close, want CLOSE_WAIT", state)
+	}
+	err = conn.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitKernelTCPState(t, client, kernelTCPClose, time.Second)
+}
