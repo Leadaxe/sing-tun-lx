@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-tun/gtcpip"
-	"github.com/sagernet/sing-tun/gtcpip/checksum"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -522,6 +521,7 @@ func (s *System) acceptLoop(listener net.Listener, tcpNat *TCPNat, isIPv6 bool) 
 		session := tcpNat.LookupBack(connPort, 0)
 		if session == nil {
 			s.logger.Trace(E.New("unknown session with port ", connPort))
+			_ = conn.Close()
 			continue
 		}
 		session.Lock()
@@ -703,7 +703,7 @@ func (s *System) processIPv4TCP(ipHdr header.IPv4, tcpHdr header.TCP) (bool, err
 	if s.tcpNat4 == nil {
 		return false, nil
 	}
-	if ipHdr.Flags()&header.IPv4FlagMoreFragments != 0 || ipHdr.FragmentOffset() != 0 {
+	if ipHdr.IsFragment() {
 		return false, E.New("ipv4: tcp: fragment dropped")
 	}
 	if len(tcpHdr) < header.TCPMinimumSize || int(tcpHdr.DataOffset()) < header.TCPMinimumSize || int(tcpHdr.DataOffset()) > len(tcpHdr) {
@@ -865,7 +865,7 @@ func rewriteIPv6TCP(ipHdr header.IPv6, tcpHdr header.TCP, txChecksumOffload bool
 }
 
 func (s *System) processIPv4UDP(ipHdr header.IPv4, udpHdr header.UDP) error {
-	if ipHdr.Flags()&header.IPv4FlagMoreFragments != 0 || ipHdr.FragmentOffset() != 0 {
+	if ipHdr.IsFragment() {
 		return E.New("ipv4: fragment dropped")
 	}
 	if len(udpHdr) < header.UDPMinimumSize {
@@ -931,7 +931,7 @@ func (s *System) preparePacketConnection(source M.Socksaddr, destination M.Socks
 }
 
 func (s *System) processIPv4ICMP(ipHdr header.IPv4, icmpHdr header.ICMPv4) (bool, error) {
-	if ipHdr.Flags()&header.IPv4FlagMoreFragments != 0 || ipHdr.FragmentOffset() != 0 {
+	if ipHdr.IsFragment() {
 		return false, E.New("ipv4: icmp: fragment dropped")
 	}
 	if len(icmpHdr) < header.ICMPv4MinimumSize {
@@ -1000,13 +1000,7 @@ func (w *systemUDPPacketWriter4) preparePacket(buffer *buf.Buffer, destination M
 	udpHdr.SetSourcePort(destination.Port)
 	udpHdr.SetLength(uint16(payloadLen + header.UDPMinimumSize))
 	if !w.txChecksumOffload {
-		udpChecksum := ^checksum.Checksum(udpHdr.Payload(), udpHdr.CalculateChecksum(
-			header.PseudoHeaderChecksum(header.UDPProtocolNumber, ipHdr.SourceAddressSlice(), ipHdr.DestinationAddressSlice(), ipHdr.PayloadLength()),
-		))
-		if udpChecksum == 0 {
-			udpChecksum = 0xffff
-		}
-		udpHdr.SetChecksum(udpChecksum)
+		udpHdr.SetChecksumFromPayload(ipHdr.SourceAddressSlice(), ipHdr.DestinationAddressSlice())
 	} else {
 		udpHdr.SetChecksum(0)
 	}
@@ -1091,13 +1085,7 @@ func (w *systemUDPPacketWriter6) preparePacket(buffer *buf.Buffer, destination M
 	udpHdr.SetSourcePort(destination.Port)
 	udpHdr.SetLength(udpLen)
 	if !w.txChecksumOffload {
-		udpChecksum := ^checksum.Checksum(udpHdr.Payload(), udpHdr.CalculateChecksum(
-			header.PseudoHeaderChecksum(header.UDPProtocolNumber, ipHdr.SourceAddressSlice(), ipHdr.DestinationAddressSlice(), ipHdr.PayloadLength()),
-		))
-		if udpChecksum == 0 {
-			udpChecksum = 0xffff
-		}
-		udpHdr.SetChecksum(udpChecksum)
+		udpHdr.SetChecksumFromPayload(ipHdr.SourceAddressSlice(), ipHdr.DestinationAddressSlice())
 	} else {
 		udpHdr.SetChecksum(0)
 	}

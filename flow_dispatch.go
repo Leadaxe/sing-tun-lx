@@ -34,6 +34,9 @@ const (
 	flowSweepInterval = 30 * time.Second
 	flowSweepLimit    = flowTableCapacity / int(flowTombstoneTimeout/flowSweepInterval)
 
+	mapShrinkThreshold = 256
+	mapShrinkRatio     = 4
+
 	flowHoldCapacity = 512
 	flowHoldPerFlow  = 128
 )
@@ -49,6 +52,7 @@ type ForwardFrameMeta struct {
 	checksumStart  uint16
 	checksumOffset uint16
 	gsoType        uint8
+	forwarded      bool
 	gsoSize        uint16
 }
 
@@ -183,9 +187,10 @@ type heldPacket struct {
 }
 
 type flowJudgement struct {
-	key     flowKey
-	packets []heldPacket
-	verdict FlowVerdict
+	key       flowKey
+	packets   []heldPacket
+	verdict   FlowVerdict
+	exhausted bool
 }
 
 type ForwardStage struct {
@@ -194,6 +199,7 @@ type ForwardStage struct {
 	resume     func()
 	access     sync.Mutex
 	table      map[flowKey]*flowEntry
+	tablePeak  int
 	judging    map[flowKey]*flowJudgement
 	judged     []*flowJudgement
 	held       int
@@ -459,7 +465,7 @@ func (s *ForwardStage) ResumeJudged(process func(packet []byte, meta ForwardFram
 			held := &judgement.packets[index]
 			parsed, _ := parseForwardPacket(held.packet)
 			parsed.transport = parsed.transport[:held.transportLength]
-			handled := s.install(judgement.key, &parsed, held.packet, &held.meta, judgement.verdict, now)
+			handled := s.install(judgement, &parsed, held.packet, &held.meta, now)
 			if !handled {
 				unhandled = append(unhandled, *held)
 			}
@@ -534,20 +540,23 @@ func (s *ForwardStage) handleHit(entry *flowEntry, packet *forwardPacket, raw []
 	}
 }
 
-func (s *ForwardStage) install(key flowKey, packet *forwardPacket, raw []byte, meta *ForwardFrameMeta, verdict FlowVerdict, now int64) bool {
+func (s *ForwardStage) install(judgement *flowJudgement, packet *forwardPacket, raw []byte, meta *ForwardFrameMeta, now int64) bool {
+	if judgement.exhausted {
+		s.stageReject(packet, raw, meta)
+		return true
+	}
 	d := s.dispatcher
+	key := judgement.key
 	existing, loaded := s.table[key]
 	if loaded {
 		if entryExpired(existing, now) {
 			s.removeEntry(key, existing, FlowCloseTimeout)
 		} else {
-			handled, remove := s.handleHit(existing, packet, raw, now, meta)
-			if remove {
-				s.removeEntry(key, existing, FlowCloseReset)
-			}
+			handled, _ := s.handleHit(existing, packet, raw, now, meta)
 			return handled
 		}
 	}
+	verdict := judgement.verdict
 	switch verdict.Action {
 	case ActionFlow:
 		if verdict.Port != nil {
@@ -560,11 +569,11 @@ func (s *ForwardStage) install(key flowKey, packet *forwardPacket, raw []byte, m
 				return true
 			}
 			if result == createFlowExhausted {
+				judgement.exhausted = true
 				if now-s.exhaustedLogAt >= int64(exhaustedLogInterval) {
 					s.exhaustedLogAt = now
 					d.logger.Warn("port selector range exhausted, rejecting flow to ", packet.destination)
 				}
-				s.installSimple(key, ActionReject, packet.protocol, now)
 				s.stageReject(packet, raw, meta)
 				return true
 			}
@@ -672,13 +681,6 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 	if !portAddress.IsValid() {
 		return nil, createFlowUnsupported
 	}
-	effectiveMTU := verdict.Port.PortMTU()
-	if s.dispatcher.mtu != 0 && (effectiveMTU == 0 || s.dispatcher.mtu < effectiveMTU) {
-		effectiveMTU = s.dispatcher.mtu
-	}
-	if packet.ipVersion == 6 && effectiveMTU != 0 && effectiveMTU < header.IPv6MinimumMTU {
-		return nil, createFlowUnsupported
-	}
 	isICMP := isICMPProtocol(packet.protocol)
 	clientDestinationAddress := packet.destination.Addr()
 	clientDestinationPort := packet.destination.Port()
@@ -692,6 +694,22 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 	}
 	if verdict.Destination.Port() != 0 && !isICMP {
 		serverPort = verdict.Destination.Port()
+	}
+	clientMTU := s.dispatcher.mtu
+	if link, ok := s.writeback.(PortWithPathMTU); ok {
+		clientMTU = link.PathMTU(packet.source.Addr())
+	}
+	var effectiveMTU uint32
+	if link, ok := portCapability[PortWithPathMTU](verdict.Port); ok {
+		effectiveMTU = link.PathMTU(serverAddress)
+	} else {
+		effectiveMTU = verdict.Port.PortMTU()
+	}
+	if clientMTU != 0 && (effectiveMTU == 0 || clientMTU < effectiveMTU) {
+		effectiveMTU = clientMTU
+	}
+	if packet.ipVersion == 6 && effectiveMTU != 0 && effectiveMTU < header.IPv6MinimumMTU {
+		return nil, createFlowUnsupported
 	}
 	nat := s.dispatcher.natFor(verdict.Port)
 	if nat == nil {
@@ -876,35 +894,29 @@ func relayFlow(output relayOutput, log logger.Logger, flow *forwardFlow, rule *r
 			}
 		}
 	}
-	if effectiveMTU != 0 && uint32(len(raw)) > effectiveMTU {
-		if packet.protocol == uint8(header.TCPProtocolNumber) {
-			headerLength, segmentSize, segmentable := tcpSegmentSize(packet, raw, effectiveMTU)
-			if segmentable {
-				countRelay(flow, len(raw), reverse)
-				rewritePacket(packet, rule, flow.effectiveMTU)
-				err := segmentTCP(output, packet, raw, headerLength, segmentSize)
-				if err != nil {
-					log.Trace(E.Cause(err, "segment packet"))
-				}
-				return
-			}
-		} else if packet.ipVersion == 4 && header.IPv4(packet.network).Flags()&header.IPv4FlagDontFragment == 0 {
-			countRelay(flow, len(raw), reverse)
-			rewritePacket(packet, rule, flow.effectiveMTU)
-			fragments, ok := fragmentIPv4Packet(header.IPv4(packet.network), flow.effectiveMTU, output.relayHeadroom())
-			if ok {
-				for _, fragment := range fragments {
-					output.relaySegment(fragment)
-				}
-			}
-			return
-		}
+	split := packet.splitForMTU(effectiveMTU, false)
+	if split.kind == splitTooBig {
 		output.relayTooBig(packet, flow.effectiveMTU)
 		return
 	}
 	countRelay(flow, len(raw), reverse)
 	rewritePacket(packet, rule, flow.effectiveMTU)
-	output.relayPacket(raw)
+	switch split.kind {
+	case splitTCP:
+		err := segmentTCP(output, packet, raw, split.headerLength, split.segmentSize)
+		if err != nil {
+			log.Trace(E.Cause(err, "segment packet"))
+		}
+	case splitIPv4:
+		fragments, ok := fragmentIPv4Packet(header.IPv4(packet.network), flow.effectiveMTU, output.relayHeadroom())
+		if ok {
+			for _, fragment := range fragments {
+				output.relaySegment(fragment)
+			}
+		}
+	default:
+		output.relayPacket(raw)
+	}
 }
 
 func countRelay(flow *forwardFlow, n int, reverse bool) {
@@ -1098,6 +1110,9 @@ func (s *ForwardStage) insertEntry(key flowKey, entry *flowEntry, now int64) {
 		s.evictEntries(now)
 	}
 	s.table[key] = entry
+	if len(s.table) > s.tablePeak {
+		s.tablePeak = len(s.table)
+	}
 }
 
 func (s *ForwardStage) evictEntries(now int64) {
@@ -1137,6 +1152,14 @@ func (s *ForwardStage) sweep(now int64) {
 		if visited >= flowSweepLimit {
 			break
 		}
+	}
+	if s.tablePeak > mapShrinkThreshold && len(s.table) <= s.tablePeak/mapShrinkRatio {
+		table := make(map[flowKey]*flowEntry, len(s.table))
+		for key, entry := range s.table {
+			table[key] = entry
+		}
+		s.table = table
+		s.tablePeak = len(table)
 	}
 }
 
