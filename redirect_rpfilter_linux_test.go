@@ -126,6 +126,30 @@ func TestRPFilterLogAlreadyZero(t *testing.T) {
 	}
 }
 
+// In a running core the TUN is up before the redirect starts, and NativeTun has
+// set its own rp_filter to 2: that must neither hide the line about the zeros
+// left by a killed run nor get into the remembered values.
+func TestRPFilterLogOwnTun(t *testing.T) {
+	set, _ := newRPFilterConf(t, map[string]string{"all": "0", "default": "0", "eth0": "0", "tun0": "2"})
+	log := &rpFilterLogRecorder{}
+	redirect := newRPFilterRedirect(t, log)
+	redirect.tunOptions.Name = "tun0"
+
+	redirect.saveRPFilter()
+	expectRPFilterLines(t, log, "info auto_redirect: rp_filter is already 0 everywhere, nothing to restore on stop")
+	zeroRPFilter(set, "tun0")
+	redirect.restoreRPFilter()
+	expectRPFilterLines(t, log)
+
+	set("all", "1")
+	set("tun0", "2")
+	redirect.saveRPFilter()
+	expectRPFilterLines(t, log, "info auto_redirect: setting rp_filter to 0 (was: all=1)")
+	zeroRPFilter(set, "all", "tun0")
+	redirect.restoreRPFilter()
+	expectRPFilterLines(t, log, "info auto_redirect: rp_filter restored (all=1)")
+}
+
 // The second auto-redirect of the process in the same namespace finds the
 // zeros of the first one: that is not a killed run, so it says nothing, and
 // the values come back when the last of the two closes.
