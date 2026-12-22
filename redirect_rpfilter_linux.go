@@ -94,6 +94,11 @@ func (r *autoRedirect) saveRPFilter() {
 	remembered := make(map[string]string)
 	for _, entry := range entries {
 		name := entry.Name()
+		if name == r.tunOptions.Name {
+			// Our own TUN: NativeTun has just set it to 2 itself and the key goes
+			// away with the link. Counting it would hide that all else is 0.
+			continue
+		}
 		if _, loaded := namespace.saved[name]; loaded {
 			continue
 		}
