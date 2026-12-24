@@ -126,6 +126,7 @@ type goSpliceStream struct {
 	readStalled    bool
 	uploadClosed   bool
 	downloadClosed bool
+	stopNotify     func()
 	idle           *goSpliceIdle // lx: idle limit after a half-close (SPEC 186)
 }
 
@@ -211,6 +212,9 @@ func (e *goEngine) handleSpliceEngage(conn *GoConn) {
 }
 
 func (e *goEngine) spliceRelease(splice *goSpliceStream, err error) {
+	if splice.stopNotify != nil {
+		splice.stopNotify()
+	}
 	splice.socket.close()
 	splice.owner.Detach()
 	splice.owner.Close()
@@ -274,8 +278,20 @@ func (e *goEngine) abortConn(conn *GoConn, err error) {
 	e.detachConn(conn, err, goDeathAbortLinger)
 }
 
-func (e *goEngine) spliceSetInterest(conn *GoConn, interest uint8) {
+func (e *goEngine) spliceUpdateInterest(conn *GoConn) {
 	splice := conn.splice
+	var interest uint8
+	switch {
+	case splice.downloadClosed:
+		if goSpliceDuplicatesSocket && !splice.uploadClosed {
+			interest = goInterestHangup
+		}
+	case !splice.readStalled:
+		interest = goInterestRead
+	}
+	if splice.blocked {
+		interest |= goInterestWrite
+	}
 	if splice.interest == interest {
 		return
 	}
@@ -287,11 +303,15 @@ func (e *goEngine) spliceSetInterest(conn *GoConn, interest uint8) {
 }
 
 func (e *goEngine) handleStreamEvent(conn *GoConn, event goSocketEvent) {
-	if event.writable && conn.splice != nil {
+	if event.hangup && conn.splice.interest&goInterestHangup != 0 {
+		e.abortConn(conn, errGoReset)
+		return
+	}
+	if event.writable && conn.splice.blocked {
 		conn.splice.blocked = false
 		e.spliceFlushUpload(conn)
 	}
-	if event.readable && conn.splice != nil {
+	if event.readable && conn.splice != nil && conn.splice.interest&goInterestRead != 0 {
 		e.spliceReadPeer(conn)
 	}
 }
@@ -363,25 +383,18 @@ func (e *goEngine) spliceFlushUpload(conn *GoConn) {
 	if consumed == conn.receiveAvailable.Load() && (conn.oooRanges == nil || conn.oooRanges.count == 0) {
 		conn.receiveChain.releaseDrained(consumed)
 	}
-	interest := splice.interest &^ goInterestWrite
-	if splice.blocked {
-		interest |= goInterestWrite
+	if conn.finReceived && !splice.uploadClosed && consumed == conn.receiveAvailable.Load() {
+		if err := splice.socket.shutdownWrite(); err != nil {
+			e.abortConn(conn, E.Cause(err, "go: shutdown peer write"))
+			return
+		}
+		splice.uploadClosed = true
+		e.spliceIdleArm(conn) // lx: half-closed, start the idle limit (SPEC 186)
+		e.spliceMaybeFinish(conn)
 	}
-	e.spliceSetInterest(conn, interest)
 	if conn.splice != nil {
-		e.spliceCheckUpload(conn)
+		e.spliceUpdateInterest(conn)
 	}
-}
-
-func (e *goEngine) spliceCheckUpload(conn *GoConn) {
-	splice := conn.splice
-	if splice.uploadClosed || !conn.finReceived || conn.receiveAvailable.Load() > conn.consumedTail.Load() {
-		return
-	}
-	splice.socket.shutdownWrite()
-	splice.uploadClosed = true
-	e.spliceIdleArm(conn) // lx: half-closed, start the idle limit (SPEC 186)
-	e.spliceMaybeFinish(conn)
 }
 
 func (e *goEngine) spliceAfterInput(conn *GoConn) {
@@ -406,7 +419,7 @@ func (e *goEngine) spliceReadPeer(conn *GoConn) {
 		budget := conn.writeBudget(0, capacity)
 		if budget <= 0 {
 			splice.readStalled = true
-			e.spliceSetInterest(conn, splice.interest&^goInterestRead)
+			e.spliceUpdateInterest(conn)
 			return
 		}
 		budget = min(budget, goSpliceReadChunk)
@@ -426,7 +439,14 @@ func (e *goEngine) spliceReadPeer(conn *GoConn) {
 		switch {
 		case errno == 0 && n == 0:
 			splice.downloadClosed = true
-			e.spliceSetInterest(conn, splice.interest&^goInterestRead)
+			if !goSpliceDuplicatesSocket && !splice.uploadClosed {
+				if peer, ok := splice.original.(net.Conn); ok {
+					splice.stopNotify = N.NotifyClose(peer, func() {
+						e.postMessage(&goMessage{kind: goMessageConnSpliceReset, conn: conn})
+					})
+				}
+			}
+			e.spliceUpdateInterest(conn)
 			if conn.splice == nil {
 				return
 			}
@@ -486,7 +506,7 @@ func (e *goEngine) spliceResume(conn *GoConn) {
 		return
 	}
 	splice.readStalled = false
-	e.spliceSetInterest(conn, splice.interest|goInterestRead)
+	e.spliceUpdateInterest(conn)
 }
 
 func (e *goEngine) spliceMaybeFinish(conn *GoConn) {
