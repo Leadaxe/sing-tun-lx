@@ -10,8 +10,8 @@ package tun
 // A peer that is alive answers a probe with an ACK however long its window
 // stays closed, and any segment from it starts the count again (RFC 1122
 // 4.2.2.17), so a slow or paused reader is never cut. The limit is the one of
-// Linux (tcp_retries2) and of gVisor: about 8 minutes of silence, longer on a
-// path with a long retransmission timeout. sing-box-lx SPEC 205.
+// Linux (tcp_retries2) and of gVisor: 8 to 15 minutes of silence, by how rare
+// the probes had become while the peer was there. sing-box-lx SPEC 205.
 
 import (
 	"syscall"
