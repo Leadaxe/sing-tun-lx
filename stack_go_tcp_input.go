@@ -1324,6 +1324,9 @@ func (e *goEngine) expirePersist(conn *GoConn, now int64) {
 		e.rearmTimer(conn)
 		return
 	}
+	if e.persistGiveUp(conn, now) { // lx: probes nobody answers end (SPEC 205)
+		return
+	}
 	segment := goSegment{offset: conn.sendUnacked.Load() - 1, flags: header.TCPFlagAck}
 	e.writeConnControl(conn, &segment)
 	conn.persistAttempts = min(conn.persistAttempts+1, 8)

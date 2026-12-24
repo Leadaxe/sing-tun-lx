@@ -112,6 +112,7 @@ type GoConn struct {
 	probeAttempts         uint8
 	handshakeAttempts     uint8
 	persistAttempts       uint8
+	persistSilence        goPersistSilence // lx: probes nobody answered (SPEC 205)
 	state                 uint8
 
 	congestion              *goCongestionOps
