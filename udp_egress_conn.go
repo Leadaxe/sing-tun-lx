@@ -69,7 +69,7 @@ func (c *udpEgressConn) lookup(destination netip.Addr) *udpEgressMember {
 	return &c.anchor
 }
 
-func (c *udpEgressConn) addMember(prefix netip.Prefix, memberControl control.Func) (remove func(), err error) {
+func (c *udpEgressConn) addMember(_ int, prefix netip.Prefix, memberControl control.Func) (remove func(), err error) {
 	network := "udp4"
 	if prefix.Addr().Is6() {
 		network = "udp6"

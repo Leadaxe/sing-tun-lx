@@ -69,7 +69,22 @@ func (s *Go) selectEngine(destination netip.AddrPort) (*goEngine, error) {
 	return s.engines[maphash.Comparable(s.engines[0].sequenceSeed, destination)%uint64(len(s.engines))], nil
 }
 
-func goAllocatePort(available func(port uint16) bool) (uint16, bool) {
+func (d *goFlowDirectory) allocatePortLocked(protocol uint8, available func(port uint16) bool) (uint16, bool) {
+	if provider, ok := d.ports.(PortWithSelectorRange); ok {
+		counter := rand.Uint32()
+		var port uint16
+		for {
+			if allocateSelector(provider.PortSelectorRanges(protocol), &counter, func(candidate uint16) bool {
+				port = candidate
+				return available(candidate)
+			}) {
+				return port, true
+			}
+			if !provider.ExpandSelectorRanges(protocol) {
+				return 0, false
+			}
+		}
+	}
 	offset := rand.IntN(goEphemeralPortSpan)
 	for attempt := range goEphemeralAttempts {
 		port := uint16(goEphemeralPortBase + (offset+attempt)%goEphemeralPortSpan)
@@ -91,9 +106,9 @@ func (e *goEngine) handleDial(conn *GoConn) {
 	directory := &e.stack.directory
 	key := flowKey{protocol: uint8(header.TCPProtocolNumber), source: conn.peer.AddrPort()}
 	directory.access.Lock()
-	port, allocated := goAllocatePort(func(port uint16) bool {
+	port, allocated := directory.allocatePortLocked(key.protocol, func(port uint16) bool {
 		key.destination = netip.AddrPortFrom(conn.local.Addr, port)
-		return directory.flows[key] == nil && directory.listeners[key.destination] == nil && !directory.reservedLocked(uint8(header.TCPProtocolNumber), key.destination)
+		return directory.flows[key] == nil && directory.listeners[key.destination] == nil && directory.acquirePortLocked(key.protocol, key.destination)
 	})
 	if allocated {
 		conn.key = key
@@ -147,6 +162,7 @@ func (e *goEngine) retransmitSyn(conn *GoConn, now int64) {
 	if err != nil {
 		e.stack.logger.Trace(E.Cause(err, "go: resend SYN"))
 	}
+	conn.handshakeStamp = 0
 	conn.handshakeDeadline = now + int64(goSynRetransmit)<<conn.handshakeAttempts
 	e.rearmTimer(conn)
 }
@@ -187,10 +203,6 @@ func (e *goEngine) inputSynSent(conn *GoConn, parsed *forwardPacket, tcpHdr head
 		conn.timestampsEnabled = false
 	}
 	e.initializeSession(conn, now, tcpHdr.WindowSize(), synOptions.MSS)
-	if conn.handshakeAttempts == 0 {
-		roundTrip := max((now-conn.handshakeStamp)/int64(time.Microsecond), 1)
-		e.ackUpdateRoundTrip(conn, 0, roundTrip, -1, roundTrip, &e.rateSample, 0, false, now)
-	}
 	e.establishConn(conn)
 	e.rearmTimer(conn)
 	e.sendAck(conn)

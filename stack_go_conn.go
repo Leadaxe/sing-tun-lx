@@ -98,18 +98,15 @@ type GoConn struct {
 	finWait2Since         int64
 	scoreboard            goScoreboard
 	timerNode             goWheelNode
-	retransmitDeadline    int64
-	probeDeadline         int64
-	persistDeadline       int64
+	transmitDeadline      int64
 	lingerDeadline        int64
 	handshakeDeadline     int64
 	handshakeStamp        int64
 	idleDeadline          int64
 	pacingDeadline        int64
-	reorderDeadline       int64
 	keepaliveDeadline     int64
+	transmitTimer         uint8
 	retransmitAttempts    uint8
-	probeAttempts         uint8
 	handshakeAttempts     uint8
 	persistAttempts       uint8
 	persistSilence        goPersistSilence // lx: probes nobody answered (SPEC 205)
@@ -186,6 +183,7 @@ type GoConn struct {
 	clientISN               uint32
 	sendISN                 uint32
 	finOffset               uint64
+	finDescriptor           goSentDescriptor
 	dyingSince              int64
 	ackNext                 *GoConn
 	blockedOn               *goBlockedWriters
@@ -209,6 +207,7 @@ type GoConn struct {
 	deliveryState    atomic.Uint64
 	pacingRate       atomic.Uint64
 	pacingStamp      atomic.Int64
+	pacingLimited    atomic.Bool
 	queuedBytes      atomic.Int64
 	departedTail     atomic.Uint64
 	queueThrottled   atomic.Bool
@@ -236,14 +235,16 @@ type GoConn struct {
 	blockedFrame       [][]byte
 	blockedMeta        ForwardFrameMeta
 	blockedValid       bool
+	stallStamp         int64
 	_                  [64]byte
 
-	writeAccess   sync.Mutex
-	bufferedTail  atomic.Uint64
-	writerWaiting atomic.Int32
-	writeDeadline pipe.Deadline
-	writeSignal   goSignal
-	_             [64]byte
+	writeAccess      sync.Mutex
+	bufferedTail     atomic.Uint64
+	writerWaiting    atomic.Int32
+	writeBlockedTail atomic.Uint64
+	writeDeadline    pipe.Deadline
+	writeSignal      goSignal
+	_                [64]byte
 
 	readAccess      sync.Mutex
 	consumedTail    atomic.Uint64
@@ -442,7 +443,7 @@ func (c *GoConn) awaitHandshake(ctx context.Context, deadlineSignal <-chan struc
 func (c *GoConn) handshakeResult() error {
 	c.access.Lock()
 	defer c.access.Unlock()
-	if c.err != nil {
+	if c.err != nil && !c.drainable {
 		return c.err
 	}
 	if c.dead && c.phase != goPhaseEstablished {
@@ -610,7 +611,7 @@ func (c *GoConn) readable() bool {
 func (c *GoConn) receiveResult() error {
 	c.access.Lock()
 	defer c.access.Unlock()
-	if c.err != nil {
+	if c.err != nil && !(c.drainable && c.finReceived) {
 		return c.err
 	}
 	if c.userClosed {
@@ -725,6 +726,7 @@ func (c *GoConn) Close() error {
 	c.userClosed = true
 	c.writeShut = true
 	c.readShut = true
+	c.drainable = false
 	linger := c.linger
 	graceful := !c.dead && !c.abort && linger != 0 && c.phase == goPhaseEstablished && !c.spliced && c.splicePending == nil &&
 		c.receiveAvailable.Load() <= c.consumedTail.Load()

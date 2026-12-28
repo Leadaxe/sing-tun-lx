@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
 	"sync"
 
 	"github.com/sagernet/sing/common/control"
@@ -30,7 +31,7 @@ type udpEgressSpec struct {
 type udpEgressWatcher struct {
 	options              UDPEgressOptions
 	anchorInterfaceIndex int
-	add                  func(prefix netip.Prefix, control control.Func) (remove func(), err error)
+	add                  func(interfaceIndex int, prefix netip.Prefix, control control.Func) (remove func(), err error)
 	access               sync.Mutex
 	members              map[udpEgressSpec]func()
 	finderElement        *list.Element[control.InterfaceUpdateCallback]
@@ -38,7 +39,7 @@ type udpEgressWatcher struct {
 
 // WatchUDPEgress calls add for each eligible local prefix. The returned
 // function removes that member. Stopping the watch removes all members.
-func WatchUDPEgress(options UDPEgressOptions, add func(prefix netip.Prefix, control control.Func) (remove func(), err error)) (stop func()) {
+func WatchUDPEgress(options UDPEgressOptions, add func(interfaceIndex int, prefix netip.Prefix, control control.Func) (remove func(), err error)) (stop func()) {
 	w := &udpEgressWatcher{
 		options:              options,
 		anchorInterfaceIndex: -1,
@@ -74,12 +75,13 @@ func (w *udpEgressWatcher) updateInterfaces(_ []control.Interface) {
 	}
 	specs := make(map[udpEgressSpec]struct{})
 	if !w.options.IsExempt() {
+		excluded := w.options.InterfaceMonitor.MyInterfaces()
 		for _, networkInterface := range w.options.InterfaceFinder.Interfaces() {
 			if networkInterface.Flags&net.FlagUp == 0 ||
 				networkInterface.Flags&net.FlagLoopback != 0 ||
 				networkInterface.Flags&net.FlagPointToPoint != 0 ||
 				networkInterface.Flags&net.FlagBroadcast == 0 ||
-				networkInterface.Index == w.anchorInterfaceIndex {
+				networkInterface.Index == w.anchorInterfaceIndex || slices.Contains(excluded, networkInterface.Name) {
 				continue
 			}
 			for _, prefix := range networkInterface.Addresses {
@@ -113,7 +115,7 @@ func (w *udpEgressWatcher) updateInterfaces(_ []control.Interface) {
 		if loaded {
 			continue
 		}
-		remove, err := w.add(spec.prefix, w.memberControl(spec))
+		remove, err := w.add(spec.interfaceIndex, spec.prefix, w.memberControl(spec))
 		if err != nil {
 			w.options.Logger.Warn(E.Cause(err, "listen egress member on ", spec.interfaceName, " (", spec.prefix.Addr(), ")"))
 			continue

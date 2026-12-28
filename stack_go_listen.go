@@ -89,13 +89,13 @@ func (e *goEngine) handleListenOpen(listener *GoListener) {
 	directory.access.Lock()
 	available := func(port uint16) bool {
 		local := netip.AddrPortFrom(listener.local.Addr(), port)
-		return directory.listeners[local] == nil && !directory.reservedLocked(uint8(header.TCPProtocolNumber), local)
+		return directory.listeners[local] == nil && directory.acquirePortLocked(uint8(header.TCPProtocolNumber), local)
 	}
 	var openErr error
 	port := listener.local.Port()
 	if port == 0 {
 		allocated := false
-		port, allocated = goAllocatePort(available)
+		port, allocated = directory.allocatePortLocked(uint8(header.TCPProtocolNumber), available)
 		if !allocated {
 			openErr = E.Cause(syscall.EADDRINUSE, "go: ephemeral ports exhausted")
 		}

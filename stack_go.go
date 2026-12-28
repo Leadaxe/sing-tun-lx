@@ -76,6 +76,7 @@ func NewGo(options StackOptions) (*Go, error) {
 			listeners:  make(map[netip.AddrPort]*GoListener),
 			tcpLocals:  make(map[netip.AddrPort]uint32),
 			reserved:   make(map[goPortKey]struct{}),
+			ports:      options.PortReservation,
 		},
 	}
 	bufferProfile := options.BufferProfile
@@ -261,11 +262,23 @@ type goFlowDirectory struct {
 	listeners  map[netip.AddrPort]*GoListener
 	tcpLocals  map[netip.AddrPort]uint32
 	reserved   map[goPortKey]struct{}
+	ports      PortWithSelectorReservation
 }
 
-func (d *goFlowDirectory) reservedLocked(protocol uint8, local netip.AddrPort) bool {
-	_, reserved := d.reserved[goPortKey{protocol: protocol, local: local}]
-	return reserved
+func (d *goFlowDirectory) acquirePortLocked(protocol uint8, local netip.AddrPort) bool {
+	if _, reserved := d.reserved[goPortKey{protocol: protocol, local: local}]; reserved {
+		return false
+	}
+	if d.ports == nil || protocol == uint8(header.TCPProtocolNumber) && (d.tcpLocals[local] > 0 || d.listeners[local] != nil) {
+		return true
+	}
+	return d.ports.ReserveSelector(protocol, local)
+}
+
+func (d *goFlowDirectory) releaseTCPPortLocked(local netip.AddrPort) {
+	if d.ports != nil && d.tcpLocals[local] == 0 && d.listeners[local] == nil {
+		d.ports.ReleaseSelector(uint8(header.TCPProtocolNumber), local)
+	}
 }
 
 func (d *goFlowDirectory) insertListenerLocked(listener *GoListener) {
@@ -282,6 +295,7 @@ func (d *goFlowDirectory) removeListener(listener *GoListener) {
 	}
 	if d.listeners[listener.local] == listener {
 		delete(d.listeners, listener.local)
+		d.releaseTCPPortLocked(listener.local)
 	}
 	d.access.Unlock()
 }
@@ -307,6 +321,9 @@ func (d *goFlowDirectory) removeUDPSocket(socket *GoUDPConn) {
 	}
 	if d.udpSockets[socket.local] == socket {
 		delete(d.udpSockets, socket.local)
+		if d.ports != nil {
+			d.ports.ReleaseSelector(uint8(header.UDPProtocolNumber), socket.local)
+		}
 	}
 	d.access.Unlock()
 }
@@ -318,10 +335,14 @@ func (d *goFlowDirectory) lookupUDPSocket(local netip.AddrPort) *GoUDPConn {
 	return socket
 }
 
-func (d *goFlowDirectory) insert(key flowKey, conn *GoConn) {
+func (d *goFlowDirectory) insert(key flowKey, conn *GoConn) bool {
 	d.access.Lock()
+	defer d.access.Unlock()
+	if !d.acquirePortLocked(key.protocol, key.destination) {
+		return false
+	}
 	d.insertLocked(key, conn)
-	d.access.Unlock()
+	return true
 }
 
 func (d *goFlowDirectory) insertLocked(key flowKey, conn *GoConn) {
@@ -346,6 +367,7 @@ func (d *goFlowDirectory) remove(key flowKey, conn *GoConn) {
 			d.tcpLocals[key.destination]--
 		} else {
 			delete(d.tcpLocals, key.destination)
+			d.releaseTCPPortLocked(key.destination)
 		}
 	}
 	d.access.Unlock()
@@ -374,13 +396,22 @@ func (s *Go) ReserveSelector(protocol uint8, address netip.AddrPort) bool {
 	default:
 		return true
 	}
+	if !directory.acquirePortLocked(protocol, address) {
+		return false
+	}
 	directory.reserved[goPortKey{protocol: protocol, local: address}] = struct{}{}
 	return true
 }
 
 func (s *Go) ReleaseSelector(protocol uint8, address netip.AddrPort) {
 	s.directory.access.Lock()
-	delete(s.directory.reserved, goPortKey{protocol: protocol, local: address})
+	key := goPortKey{protocol: protocol, local: address}
+	if _, reserved := s.directory.reserved[key]; reserved {
+		delete(s.directory.reserved, key)
+		if s.directory.ports != nil {
+			s.directory.ports.ReleaseSelector(protocol, address)
+		}
+	}
 	s.directory.access.Unlock()
 }
 

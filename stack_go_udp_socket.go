@@ -122,13 +122,13 @@ func (e *goEngine) handleUDPOpen(socket *GoUDPConn) {
 	directory.access.Lock()
 	available := func(port uint16) bool {
 		local := netip.AddrPortFrom(socket.local.Addr(), port)
-		return directory.udpSockets[local] == nil && !directory.reservedLocked(uint8(header.UDPProtocolNumber), local)
+		return directory.udpSockets[local] == nil && directory.acquirePortLocked(uint8(header.UDPProtocolNumber), local)
 	}
 	var openErr error
 	port := socket.local.Port()
 	if port == 0 {
 		allocated := false
-		port, allocated = goAllocatePort(available)
+		port, allocated = directory.allocatePortLocked(uint8(header.UDPProtocolNumber), available)
 		if !allocated {
 			openErr = E.Cause(syscall.EADDRINUSE, "go: ephemeral ports exhausted")
 		}

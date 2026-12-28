@@ -380,7 +380,7 @@ func (e *goEngine) spliceFlushUpload(conn *GoConn) {
 	}
 	consumed := conn.consumedTail.Load()
 	conn.receiveChain.releaseBelow(consumed)
-	if consumed == conn.receiveAvailable.Load() && (conn.oooRanges == nil || conn.oooRanges.count == 0) {
+	if consumed == conn.receiveAvailable.Load() && (conn.oooRanges == nil || len(conn.oooRanges.ranges) == 0) {
 		conn.receiveChain.releaseDrained(consumed)
 	}
 	if conn.finReceived && !splice.uploadClosed && consumed == conn.receiveAvailable.Load() {
@@ -413,12 +413,14 @@ func (e *goEngine) spliceReadPeer(conn *GoConn) {
 	// Empty speculative reads must not keep the partial tail slab while the
 	// socket is waiting. Unacknowledged and out-of-order data remain retained.
 	defer conn.releaseDrainedSlabs()
+	conn.checkAppLimited()
 	splice := conn.splice
 	capacity := conn.loadTransmitCapacity()
 	for !splice.downloadClosed {
 		budget := conn.writeBudget(0, capacity)
 		if budget <= 0 {
 			splice.readStalled = true
+			conn.writeBlockedTail.Store(conn.bufferedTail.Load())
 			e.spliceUpdateInterest(conn)
 			return
 		}
@@ -485,8 +487,8 @@ func (e *goEngine) spliceTransmit(conn *GoConn) bool {
 	}
 	_, result, armed := conn.transmitLoop(false, 0)
 	conn.transmitAccess.Unlock()
-	if conn.retransmitDeadline == 0 && (armed || conn.hasOutstanding()) {
-		e.rearmRetransmit(conn)
+	if armed || conn.transmitTimer == goTransmitTimerNone && conn.hasOutstanding() {
+		e.handleRetransmitArm(conn)
 	}
 	if conn.dead {
 		return false

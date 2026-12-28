@@ -52,6 +52,7 @@ type StackOptions struct {
 	MemoryPressure         func() MemoryPressure
 	BufferProfile          BufferProfile
 	TCPCongestionControl   string
+	PortReservation        PortWithSelectorReservation
 }
 
 func NewStack(
