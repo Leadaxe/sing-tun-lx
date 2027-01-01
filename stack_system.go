@@ -201,7 +201,10 @@ func (s *System) listenTCP(isIPv6 bool) (net.Listener, error) {
 }
 
 func (s *System) start() error {
-	_ = fixWindowsFirewall()
+	// lx: SPEC 224: without the rule TCP through the tunnel may not work.
+	if err := fixWindowsFirewall(); err != nil {
+		s.logger.Warn(E.Cause(err, "add Windows Firewall rule"))
+	}
 	var tcpListener net.Listener
 	var err error
 	if s.inet4NextAddress.IsValid() {

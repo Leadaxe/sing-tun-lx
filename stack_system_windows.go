@@ -2,16 +2,15 @@ package tun
 
 import (
 	"errors"
-	"os"
-	"path/filepath"
 
 	"github.com/sagernet/sing-tun/internal/winfw"
+	E "github.com/sagernet/sing/common/exceptions"
 
 	"golang.org/x/sys/windows"
 )
 
 func fixWindowsFirewall() error {
-	absPath, err := filepath.Abs(os.Args[0])
+	absPath, err := firewallApplicationPath() // lx: SPEC 224
 	if err != nil {
 		return err
 	}
@@ -25,7 +24,10 @@ func fixWindowsFirewall() error {
 		Profiles:        winfw.NET_FW_PROFILE2_ALL,
 	}
 	_, err = winfw.FirewallRuleAddAdvanced(rule)
-	return err
+	if err != nil {
+		return E.Cause(err, absPath) // lx: SPEC 224
+	}
+	return nil
 }
 
 func retryableListenError(err error) bool {
