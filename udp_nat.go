@@ -715,7 +715,7 @@ func (c *UDPNatConn) ReadPacket(buffer *buf.Buffer) (addr M.Socksaddr, err error
 	if err != nil {
 		return M.Socksaddr{}, err
 	}
-	if buffer.IsFull() {
+	if packet.buffer.Len() > buffer.FreeLen() {
 		err = io.ErrShortBuffer
 	} else {
 		_, err = buffer.Write(packet.buffer.Bytes())
