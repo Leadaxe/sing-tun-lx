@@ -281,6 +281,7 @@ func (r *autoRedirect) Start() error {
 		if err != nil {
 			return err
 		}
+		r.flushResolvedCache() // lx: SPEC 229
 	} else {
 		r.cleanupIPTables()
 		err = r.setupIPTables()
