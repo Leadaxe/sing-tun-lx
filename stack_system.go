@@ -205,6 +205,8 @@ func (s *System) start() error {
 	// lx: SPEC 224: without the rule TCP through the tunnel may not work.
 	if err := fixWindowsFirewall(); err != nil {
 		s.logger.Warn(E.Cause(err, "add Windows Firewall rule"))
+	} else {
+		startRemoveStaleFirewallRules(s.logger) // lx: SPEC 228
 	}
 	var tcpListener net.Listener
 	var err error
