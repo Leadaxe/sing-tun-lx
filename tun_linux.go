@@ -1242,6 +1242,11 @@ func (t *NativeTun) setSearchDomainForSystemdResolved() error {
 	if err != nil {
 		return err
 	}
+	// lx: SPEC 229 — no password prompts where auto_redirect intercepts DNS
+	if quiet := t.options.resolvedQuiet(ctlPath); quiet != nil {
+		go quiet.configure(t.options.Name, t.options.Logger, resolvedCommands(t.options.Name, common.Map(dnsAddress, netip.Addr.String)))
+		return nil
+	}
 	go func() {
 		_ = shell.Exec(ctlPath, "dnsovertls", t.options.Name, "no").Run()
 		_ = shell.Exec(ctlPath, "domain", t.options.Name, "~.").Run()
@@ -1261,12 +1266,22 @@ func (t *NativeTun) FlushDNSCache() {
 	}
 	// systemd-resolved flushes the cache of a link only when the link switches its current DNS server
 	// (link_set_dns_server in resolved-link.c), which a network change never causes for the TUN link.
+	// lx: SPEC 229
+	if quiet := t.options.resolvedQuiet(ctlPath); quiet != nil {
+		go quiet.flushCaches()
+		return
+	}
 	go shell.Exec(ctlPath, "flush-caches").Run()
 }
 
 func (t *NativeTun) unsetSearchDomainForSystemdResolved() {
 	ctlPath, err := exec.LookPath("resolvectl")
 	if err != nil {
+		return
+	}
+	// lx: SPEC 229
+	if quiet := t.options.resolvedQuiet(ctlPath); quiet != nil {
+		quiet.close(t.options.Name)
 		return
 	}
 	_ = shell.Exec(ctlPath, "revert", t.options.Name).Run()
