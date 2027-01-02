@@ -8,6 +8,8 @@ package tun
 // traffic went past the tunnel without a word. These chains set it.
 
 import (
+	"os/exec"
+
 	"github.com/sagernet/netlink"
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
@@ -25,9 +27,11 @@ func (r *autoRedirect) iptablesMarkChains() (output string, preRouting string) {
 // the tunnel and goes on to the main one.
 func (r *autoRedirect) iptablesMarkRules(isIPv6 bool) []string {
 	output, preRouting := r.iptablesMarkChains()
-	linkLocal, multicast := "169.254.0.0/16", "224.0.0.0/4"
+	// The same as in nftables. The broadcast answers of a DHCP server of this
+	// machine would otherwise go to the tunnel.
+	excluded := []string{"169.254.0.0/16", "224.0.0.0/4", "255.255.255.255"}
 	if isIPv6 {
-		linkLocal, multicast = "fe80::/10", "ff00::/8"
+		excluded = []string{"fe80::/10", "ff00::/8"}
 	}
 	setMark := F.ToString(" -j MARK --set-mark ", r.tunOptions.AutoRedirectInputMark)
 	var rules []string
@@ -45,12 +49,11 @@ func (r *autoRedirect) iptablesMarkRules(isIPv6 bool) []string {
 		if chain == output && r.shouldSkipOutputChain() {
 			continue
 		}
-		rules = append(rules,
-			// The answers of a connection that came from outside go back the same way.
-			chain+" -m conntrack --ctdir REPLY -j RETURN",
-			chain+" -d "+linkLocal+" -j RETURN",
-			chain+" -d "+multicast+" -j RETURN",
-		)
+		// The answers of a connection that came from outside go back the same way.
+		rules = append(rules, chain+" -m conntrack --ctdir REPLY -j RETURN")
+		for _, address := range excluded {
+			rules = append(rules, chain+" -d "+address+" -j RETURN")
+		}
 		if chain == preRouting && len(r.tunOptions.IncludeInterface) > 0 {
 			for _, name := range r.tunOptions.IncludeInterface {
 				rules = append(rules, chain+" -i "+name+setMark)
@@ -85,17 +88,21 @@ func (r *autoRedirect) setupIPTablesMark(iptablesPath string, isIPv6 bool) error
 	for i, command := range commands {
 		commands[i] = "-t mangle " + command
 	}
-	// OpenWrt with firewall3 rejects what it forwards to an interface without a
-	// zone; for firewall4 the nftables mode takes care of it.
-	forward := r.tableName + "-forward"
-	commands = append(commands,
-		"-t filter -N "+forward,
-		"-t filter -A "+forward+" -o "+r.tunOptions.Name+" -j ACCEPT",
-		"-t filter -A "+forward+" -i "+r.tunOptions.Name+" -j ACCEPT",
-		"-t filter -I FORWARD -j "+forward,
-	)
+	// OpenWrt rejects what it forwards to an interface without a zone. Accept it
+	// there only, as configureOpenWRTFirewall4 does: elsewhere the forwarding
+	// policy is the business of the machine.
+	_, err := exec.LookPath("fw3")
+	if err == nil {
+		forward := r.tableName + "-forward"
+		commands = append(commands,
+			"-t filter -N "+forward,
+			"-t filter -A "+forward+" -o "+r.tunOptions.Name+" -j ACCEPT",
+			"-t filter -A "+forward+" -i "+r.tunOptions.Name+" -j ACCEPT",
+			"-t filter -I FORWARD -j "+forward,
+		)
+	}
 	for _, command := range commands {
-		err := r.runShell(iptablesPath, command)
+		err = r.runShell(iptablesPath, command)
 		if err != nil {
 			return E.Cause(err, "set the marks of auto_redirect")
 		}

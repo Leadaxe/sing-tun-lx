@@ -50,6 +50,8 @@ func TestIPTablesMark(t *testing.T) {
 		"-A sing-box-mark-output" + mark,
 		"-A sing-box-mark-prerouting -i tun0 -j RETURN\n",
 		"-A sing-box-mark-prerouting -m conntrack --ctdir REPLY -j RETURN\n",
+		"-A sing-box-mark-output -d 255.255.255.255 -j RETURN\n",
+		"-A sing-box-mark-prerouting -d 255.255.255.255 -j RETURN\n",
 		"-A sing-box-mark-prerouting" + mark,
 		"-I OUTPUT -j sing-box-mark-output\n",
 		"-I PREROUTING -j sing-box-mark-prerouting\n",
@@ -58,9 +60,20 @@ func TestIPTablesMark(t *testing.T) {
 			t.Errorf("no rule %q in\n%s", rule, plain)
 		}
 	}
-	if !strings.Contains(plain, "-t filter -I FORWARD -j sing-box-forward\n") {
-		t.Error(plain)
+	if strings.Contains(plain, "FORWARD") {
+		t.Error("forwarding is opened on a machine without firewall3: ", plain)
 	}
+	fw3Dir := t.TempDir()
+	err = os.WriteFile(filepath.Join(fw3Dir, "fw3"), []byte("#!/bin/sh\n"), 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("firewall3", func(t *testing.T) {
+		t.Setenv("PATH", fw3Dir+":"+os.Getenv("PATH"))
+		if openWrt := run(Options{}); !strings.Contains(openWrt, "-t filter -I FORWARD -j sing-box-forward\n") {
+			t.Error(openWrt)
+		}
+	})
 	gateway := run(Options{IncludeInterface: []string{"lan0"}, ExcludeUID: []ranges.Range[uint32]{ranges.New[uint32](5, 7)}})
 	if strings.Contains(gateway, "output"+mark) || strings.Contains(gateway, "prerouting"+mark) || !strings.Contains(gateway, "prerouting -i lan0"+mark) {
 		t.Error(gateway)
