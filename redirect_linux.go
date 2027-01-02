@@ -242,6 +242,7 @@ func (r *autoRedirect) Start() error {
 			_ = r.Close()
 			return err
 		}
+		r.flushResolvedCache() // lx: SPEC 229
 		return nil
 	}
 	r.cleanupIPTables()
