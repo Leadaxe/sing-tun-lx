@@ -6,7 +6,7 @@ package tun
 // CAP_NET_ADMIN, which systemd-resolved does not look at. Every resolvectl
 // call then goes to Polkit, and the system asks for a password at each start,
 // stop and network change. With auto_redirect the answer does not matter for
-// DNS: port 53 is redirected into the tunnel by nftables whichever server
+// DNS: port 53 is redirected into the tunnel by the firewall whichever server
 // systemd-resolved asks. So the calls stay, for the users whose Polkit rules
 // allow them, but they never ask.
 
@@ -58,11 +58,6 @@ var resolvedActions = map[string]string{
 // wherever they do not: there a refused resolvectl is a DNS leak.
 func (o *Options) resolvedIntercepted() bool {
 	if !o.AutoRedirectMarkMode || o.DNSModeOrDefault() != DNSModeHijack || o.NetNs != "" {
-		return false
-	}
-	// The iptables mode has no DNS rules.
-	disableNFTables, err := strconv.ParseBool(os.Getenv("DISABLE_NFTABLES"))
-	if err == nil && disableNFTables {
 		return false
 	}
 	// Same condition as shouldSkipOutputChain.

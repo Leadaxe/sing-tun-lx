@@ -265,6 +265,7 @@ func (r *autoRedirect) Start() error {
 		return E.Cause(err, "setup iptables")
 	}
 	r.enableForwarding()
+	r.flushResolvedCache() // lx: SPEC 229
 	r.registerNetworkCallback(func() {
 		updateErr := r.updateIPTablesNetwork()
 		if updateErr != nil {

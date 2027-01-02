@@ -276,7 +276,6 @@ func TestResolvedUnchanged(t *testing.T) {
 		{"root", 0, nil, nil},
 		{"no auto_redirect", 1000, nil, func(o *Options) { o.AutoRedirectMarkMode = false }},
 		{"dns_mode native", 1000, nil, func(o *Options) { o.DNSMode = DNSModeNative }},
-		{"iptables", 1000, map[string]string{"DISABLE_NFTABLES": "1"}, nil},
 		{"no IPv6 address", 1000, nil, func(o *Options) { o.Inet6Address = nil }},
 		{"include_interface", 1000, nil, func(o *Options) { o.IncludeInterface = []string{"br-lan"} }},
 		{"systemd-resolved excluded", 1000, nil, func(o *Options) { o.ExcludeUID = []ranges.Range[uint32]{ranges.NewSingle(ownUID)} }},
@@ -293,6 +292,10 @@ func TestResolvedUnchanged(t *testing.T) {
 	r := newResolvedTest(t, 1000, nil, func(o *Options) { o.ExcludeUID = []ranges.Range[uint32]{ranges.NewSingle(ownUID + 1)} })
 	if !r.tun.options.resolvedIntercepted() {
 		t.Fatal("another excluded user must not matter")
+	}
+	r = newResolvedTest(t, 1000, map[string]string{"DISABLE_NFTABLES": "1"}, nil)
+	if !r.tun.options.resolvedIntercepted() {
+		t.Fatal("the iptables mode has DNS rules as well")
 	}
 }
 
