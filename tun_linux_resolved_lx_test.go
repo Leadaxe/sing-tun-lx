@@ -3,6 +3,9 @@
 package tun
 
 import (
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -199,11 +202,61 @@ func TestResolvedStrictDNSOverTLS(t *testing.T) {
 	r.start()
 	r.log()
 	line := r.log()
-	if !strings.HasPrefix(line, "WARN ") || !strings.Contains(line, "strict DNS over TLS") {
+	if !strings.HasPrefix(line, "WARN ") || !strings.Contains(line, "DNS over TLS is on (yes)") {
 		t.Fatal(line)
 	}
 	if calls := r.read(""); len(calls) > 0 {
 		t.Fatal(calls)
+	}
+}
+
+// In the opportunistic mode the server decides: with TLS on port 853
+// systemd-resolved stays there, without it goes back to port 53.
+func TestResolvedOpportunisticDNSOverTLS(t *testing.T) {
+	server := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(server.Close)
+	_, tlsPort, err := net.SplitHostPort(server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, closedPort, _ := net.SplitHostPort(closed.Addr().String())
+	closed.Close()
+	oldRuntimeDir, oldPort := resolvedRuntimeDir, resolvedTLSPort
+	resolvedRuntimeDir = t.TempDir()
+	t.Cleanup(func() { resolvedRuntimeDir, resolvedTLSPort = oldRuntimeDir, oldPort })
+	err = os.WriteFile(filepath.Join(resolvedRuntimeDir, "resolv.conf"), []byte("# comment\nnameserver 127.0.0.1\nsearch .\n"), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, testCase := range []struct {
+		name, port, allow string
+		warn              bool
+	}{
+		{"server with TLS", tlsPort, "", true},
+		{"server without TLS", closedPort, "", false},
+		// The queries go to the tunnel, which has no TLS.
+		{"servers allowed", tlsPort, "domain default-route dns revert", false},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			resolvedTLSPort = testCase.port
+			r := newResolvedTest(t, 1000, map[string]string{"DOT": "opportunistic", "ALLOW": testCase.allow}, nil)
+			control := r.tun.options.resolvedQuiet(filepath.Join(strings.Split(os.Getenv("PATH"), ":")[0], "resolvectl"))
+			control.configure("tun0", r.tun.options.Logger, resolvedCommands("tun0", []string{"172.19.0.2"}))
+			r.log()
+			if testCase.warn {
+				line := r.log()
+				if !strings.HasPrefix(line, "WARN ") || !strings.Contains(line, "DNS over TLS is on (opportunistic)") {
+					t.Fatal(line)
+				}
+			}
+			if len(r.lines) > 0 {
+				t.Fatal(<-r.lines)
+			}
+		})
 	}
 }
 

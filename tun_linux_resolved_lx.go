@@ -13,10 +13,13 @@ package tun
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"net"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -25,13 +28,20 @@ import (
 	"github.com/sagernet/sing/common/ranges"
 )
 
-const resolvedCommandTimeout = 10 * time.Second
+const (
+	resolvedCommandTimeout = 10 * time.Second
+	resolvedProbeTimeout   = 5 * time.Second
+)
 
 // Variables for the tests.
 var (
 	resolvedGetuid     = os.Geteuid
 	resolvedRuntimeDir = "/run/systemd/resolve"
+	resolvedTLSPort    = "853"
 )
+
+// resolvectlQuietFlag remembers by path whether resolvectl has --no-ask-password.
+var resolvectlQuietFlag sync.Map
 
 // resolvedActions maps the resolvectl commands in use to their Polkit actions.
 var resolvedActions = map[string]string{
@@ -105,9 +115,7 @@ func (c *resolvedQuietControl) output(path string, args ...string) (string, erro
 // run reports whether the system refused the command.
 func (c *resolvedQuietControl) run(command string, args ...string) (refused bool) {
 	args = append([]string{command}, args...)
-	// resolvectl has the flag since systemd 257.
-	_, err := c.output(c.ctlPath, "--no-ask-password", "--version")
-	if err == nil {
+	if c.hasQuietFlag() {
 		args = append([]string{"--no-ask-password"}, args...)
 	} else if !c.authorized("org.freedesktop.resolve1." + resolvedActions[command]) {
 		// Up to systemd 255 it is systemd-resolved that tells Polkit to ask,
@@ -120,6 +128,17 @@ func (c *resolvedQuietControl) run(command string, args ...string) (refused bool
 	}
 	output = strings.ToLower(output)
 	return strings.Contains(output, "authentication required") || strings.Contains(output, "access denied") || strings.Contains(output, "not authorized")
+}
+
+// hasQuietFlag: resolvectl has --no-ask-password since systemd 257.
+func (c *resolvedQuietControl) hasQuietFlag() bool {
+	known, loaded := resolvectlQuietFlag.Load(c.ctlPath)
+	if loaded {
+		return known.(bool)
+	}
+	_, err := c.output(c.ctlPath, "--no-ask-password", "--version")
+	resolvectlQuietFlag.Store(c.ctlPath, err == nil)
+	return err == nil
 }
 
 // authorized asks Polkit about this process without user interaction. Only an
@@ -156,29 +175,64 @@ func processStartTime() string {
 	return string(fields[19])
 }
 
-// strictDNSOverTLS reports whether a server systemd-resolved already has is
-// only asked over TLS: port 853 is not redirected.
-func (c *resolvedQuietControl) strictDNSOverTLS() bool {
+// dnsOverTLS returns the mode in effect for the servers systemd-resolved
+// already has: "yes", "opportunistic" or "".
+func (c *resolvedQuietControl) dnsOverTLS() string {
 	output, _ := c.output(c.ctlPath, "dnsovertls")
-	return common.Any(strings.Split(output, "\n"), func(it string) bool {
-		return strings.HasSuffix(strings.TrimSpace(it), ": yes")
-	})
+	lines := common.Map(strings.Split(output, "\n"), strings.TrimSpace)
+	for _, mode := range []string{"yes", "opportunistic"} {
+		if common.Any(lines, func(it string) bool { return strings.HasSuffix(it, ": "+mode) }) {
+			return mode
+		}
+	}
+	return ""
+}
+
+// serverSpeaksTLS reports whether one of the servers of systemd-resolved takes
+// TLS on port 853. In the opportunistic mode it then stays there, with a
+// certificate of any kind; without an answer it goes back to port 53.
+func serverSpeaksTLS() bool {
+	content, err := os.ReadFile(resolvedRuntimeDir + "/resolv.conf")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(content), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 || fields[0] != "nameserver" {
+			continue
+		}
+		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: resolvedProbeTimeout}, "tcp", net.JoinHostPort(fields[1], resolvedTLSPort), &tls.Config{InsecureSkipVerify: true})
+		if err == nil {
+			_ = conn.Close()
+			return true
+		}
+	}
+	return false
 }
 
 func (c *resolvedQuietControl) configure(name string, log logger.Logger, commands [][]string) {
 	var (
-		refused []string
-		strict  bool
+		refused    []string
+		ownServers bool
+		mode       string
 	)
 	for _, command := range commands {
 		if !c.run(command[0], command[1:]...) {
 			continue
 		}
 		refused = append(refused, resolvedActions[command[0]])
-		if command[0] == "dnsovertls" && c.strictDNSOverTLS() {
+		switch command[0] {
+		case "dnsovertls":
+			mode = c.dnsOverTLS()
+		case "dns":
+			ownServers = true
+			if mode == "" {
+				mode = c.dnsOverTLS()
+			}
+		}
+		if mode == "yes" {
 			// The interface would take the strict mode over, and the tunnel
 			// does not answer on port 853: leave systemd-resolved as it is.
-			strict = true
 			break
 		}
 	}
@@ -186,8 +240,9 @@ func (c *resolvedQuietControl) configure(name string, log logger.Logger, command
 		return
 	}
 	log.Info("systemd-resolved: no permission to configure ", name, " (", strings.Join(refused, ", "), "), DNS is intercepted by auto_redirect")
-	if strict {
-		log.Warn("systemd-resolved: strict DNS over TLS is on, DNS rules do not see its queries; set DNSOverTLS=no in resolved.conf or allow org.freedesktop.resolve1 actions in Polkit")
+	// Port 853 is not redirected.
+	if mode == "yes" || mode == "opportunistic" && ownServers && serverSpeaksTLS() {
+		log.Warn("systemd-resolved: DNS over TLS is on (", mode, "), DNS rules do not see its queries; set DNSOverTLS=no in resolved.conf or allow org.freedesktop.resolve1 actions in Polkit")
 	}
 }
 
