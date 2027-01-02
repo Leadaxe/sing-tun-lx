@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/sagernet/sing/common"
+
 	"github.com/go-ole/go-ole"
 	"github.com/go-ole/go-ole/oleutil"
 	"golang.org/x/sys/windows"
@@ -21,6 +23,9 @@ import (
 // Windows removes a rule by name and does not say which one goes when several
 // share it. So a name is removed only if every rule that carries it is
 // approved.
+//
+// Removing many rules takes seconds, so remove is asked twice: while the rules
+// are listed and again right before the removal.
 //
 // A rule that cannot be removed does not stop the others; the error is that of
 // the first one.
@@ -87,7 +92,7 @@ func FirewallRulesRemove(named func(name string) bool, remove func(rule FWRule) 
 		firstErr error
 	)
 	for _, group := range names {
-		if group.keep {
+		if group.keep || !common.All(group.rules, remove) {
 			continue
 		}
 		for _, rule := range group.rules {

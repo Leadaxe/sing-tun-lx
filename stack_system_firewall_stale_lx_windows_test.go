@@ -141,12 +141,57 @@ func TestFirewallStaleRules(t *testing.T) {
 	require.Empty(t, log.warnings)
 	require.Empty(t, log.infos)
 
+	// A program that appears after the rules are listed keeps its rule.
+	late := missing("late")
+	add(ruleName(late), late, nil)
+	asked := 0
+	removed, err := winfw.FirewallRulesRemove(func(name string) bool {
+		return name == ruleName(late)
+	}, func(rule winfw.FWRule) bool {
+		asked++
+		isMissing := isMissingProgram(rule.ApplicationName)
+		if asked == 1 {
+			require.True(t, isMissing)
+			require.NoError(t, os.Mkdir(filepath.Dir(late), 0o755))
+			require.NoError(t, os.WriteFile(late, nil, 0o755))
+		}
+		return isMissing
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, asked)
+	require.Empty(t, removed)
+	require.Len(t, list(), len(kept)+1)
+
+	// A panic in the background ends as a line in the log.
+	add(ruleName(missing("panic")), missing("panic"), nil)
+	warning := make(chan string, 1)
+	startRemoveStaleFirewallRules(&firewallPanicLogger{warning: warning})
+	select {
+	case message := <-warning:
+		require.Contains(t, message, "panic: test")
+	case <-time.After(10 * time.Second):
+		t.Fatal("no warning about the panic")
+	}
+
 	// The rule of the running program is still there: nothing to add.
 	current, err := firewallApplicationPath()
 	require.NoError(t, err)
 	added, err := winfw.FirewallRuleAddAdvanced(winfw.FWRule{Name: ruleName(current)})
 	require.NoError(t, err)
 	require.False(t, added)
+}
+
+type firewallPanicLogger struct {
+	logger.Logger
+	warning chan string
+}
+
+func (l *firewallPanicLogger) Info(...any) {
+	panic("test")
+}
+
+func (l *firewallPanicLogger) Warn(args ...any) {
+	l.warning <- fmt.Sprint(args...)
 }
 
 type firewallTestLogger struct {

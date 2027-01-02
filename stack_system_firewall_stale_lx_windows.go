@@ -30,6 +30,11 @@ func startRemoveStaleFirewallRules(logger logger.Logger) {
 			return
 		}
 		defer staleFirewallAccess.Unlock()
+		defer func() {
+			if r := recover(); r != nil {
+				logger.Warn("remove Windows Firewall rules of missing programs: panic: ", r)
+			}
+		}()
 		removeStaleFirewallRules(logger)
 	}()
 }
