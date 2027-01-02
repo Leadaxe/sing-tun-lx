@@ -726,6 +726,10 @@ func (t *NativeTun) rules() []*netlink.Rule {
 			rules = append(rules, it)
 			priority++
 
+			if t.options.AutoRedirectIPTables { // lx: SPEC 233
+				rules = append(rules, t.iptablesMarkRoutes(priority, inputMark, unix.AF_INET)...)
+			}
+
 			it = netlink.NewRule()
 			it.Priority = priority
 			it.Mark = inputMark
@@ -750,6 +754,10 @@ func (t *NativeTun) rules() []*netlink.Rule {
 			it.Family = unix.AF_INET6
 			rules = append(rules, it)
 			priority6++
+
+			if t.options.AutoRedirectIPTables { // lx: SPEC 233
+				rules = append(rules, t.iptablesMarkRoutes(priority6, inputMark, unix.AF_INET6)...)
+			}
 
 			it = netlink.NewRule()
 			it.Priority = priority6

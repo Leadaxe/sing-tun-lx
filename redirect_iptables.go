@@ -27,10 +27,15 @@ func (r *autoRedirect) setupIPTables() error {
 }
 
 func (r *autoRedirect) setupIPTablesForFamily(iptablesPath string) error {
+	// lx: SPEC 233
+	err := r.setupIPTablesMark(iptablesPath, iptablesPath == r.ip6tablesPath)
+	if err != nil {
+		return err
+	}
 	tableNameOutput := r.tableName + "-output"
 	redirectPort := r.redirectPort()
 	// OUTPUT
-	err := r.runShell(iptablesPath, "-t nat -N", tableNameOutput)
+	err = r.runShell(iptablesPath, "-t nat -N", tableNameOutput)
 	if err != nil {
 		return err
 	}
@@ -75,6 +80,7 @@ func (r *autoRedirect) cleanupIPTables() {
 }
 
 func (r *autoRedirect) cleanupIPTablesForFamily(iptablesPath string) {
+	r.cleanupIPTablesMark(iptablesPath) // lx: SPEC 233
 	tableNameOutput := r.tableName + "-output"
 	tableNameInput := r.tableName + "-input"
 

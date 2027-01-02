@@ -84,6 +84,7 @@ type Options struct {
 	IPRoute2RuleIndex                     int
 	IPRoute2AutoRedirectFallbackRuleIndex int
 	AutoRedirectMarkMode                  bool
+	AutoRedirectIPTables                  bool // lx: SPEC 233
 	AutoRedirectInputMark                 uint32
 	AutoRedirectOutputMark                uint32
 	AutoRedirectResetMark                 uint32
